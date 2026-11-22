@@ -41,6 +41,8 @@ DATABASE_PATH=instance/solar_dashboard.db
 POLESTAR_EMAIL=your-polestar-id-email
 POLESTAR_PASSWORD=your-polestar-id-password
 POLESTAR_VIN=your-vehicle-identification-number
+VIESSMANN_CLIENT_ID=your-viessmann-developer-client-id
+VIESSMANN_REDIRECT_URI=http://localhost:8000/viessmann/callback
 SIMULATION_MODE=false
 SIMULATION_DATABASE_PATH=instance/simulation.db
 ```
@@ -53,6 +55,13 @@ Daily solar totals and Wattpilot charging sessions are stored in the SQLite
 database at `instance/solar_dashboard.db`. Collection runs in the background as
 long as the application is running; the browser does not need to remain open.
 The optional `DATABASE_PATH` setting can place the database elsewhere.
+Solar and heat pump history uses the server's time zone for display. Set
+`SITE_TIMEZONE` to an IANA name, such as `Europe/Vienna`, if it differs from the
+server's zone. Set it before first opening a database copied from a different
+time zone. On first startup after upgrading, the dashboard converts legacy
+solar and Viessmann timestamps to UTC using this zone. Keep a SQLite backup from
+before upgrading if you need to roll back. Earlier timestamps in
+the repeated fall-back hour cannot be separated retroactively.
 
 Wattpilot energy delivered to the car is integrated from live charging power
 into five-minute buckets. The dashboard shows today's total, the last seven
@@ -62,6 +71,46 @@ Polestar settings are optional. When configured, the dashboard fetches the
 vehicle battery level and estimated range every ten minutes through the
 `unofficial-polestar-api` package. It uses read-only, short-lived cloud polls;
 `POLESTAR_VIN` is optional when the account contains only one vehicle.
+
+### Viessmann heating
+
+1. Sign in to the [Viessmann Developer Portal](https://app.developer.viessmann-climatesolutions.com/)
+   with your ViCare account and create a client. Register the exact redirect URI
+   `http://localhost:8000/viessmann/callback`. If the dashboard uses a different
+   port, register and configure the matching URI instead.
+2. Run the configuration wizard, enable Viessmann, and enter the client ID and
+   registered redirect URI. Restart the dashboard.
+3. Open the dashboard on the computer running it and select **Connect Viessmann**.
+   Sign in through Viessmann in the browser. The dashboard does not need your
+   ViCare password. Its OAuth tokens are kept in `instance/viessmann_tokens.json`.
+
+On a headless Pi, run this on your laptop and keep the SSH session open:
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8000:127.0.0.1:8000 user@raspberrypi
+```
+
+Open `http://localhost:8000` on your laptop and select **Connect Viessmann**.
+The dashboard must be listening on the Pi's loopback address. Replace the SSH
+user and host with yours. The local port and hostname in the browser must match
+the registered redirect URI, and the destination port must match the Pi's
+dashboard. You can close the tunnel after authorization.
+
+The integration reads the first heating device and polls every five minutes.
+The card shows supported temperatures, compressor status, hot-water charging,
+and electrical power or energy for heating and hot water when provided by the
+device and API plan. Some models expose only compressor 0's weekly energy.
+Some Vitocal 300-G gateways [do not expose electrical consumption](https://community.viessmann.de/t5/The-Viessmann-API/Energy-consumption-for-Viessmann-heat-pump-300G/td-p/289425).
+Missing values are shown as unavailable rather than estimated. A separate
+electricity meter is needed to measure consumption when the API omits it.
+
+The comparison shows the last 24 hours and a seven-day hourly profile of solar production and grid export alongside heat
+pump power and observed compressor/hot-water activity. Activity is a count of
+polls, not measured runtime, and the cloud readings may be delayed. The weekly
+profile only uses completed hours with both solar data and heat pump readings.
+It shows how many hours overlap. Solar totals cover only periods when the dashboard
+collected inverter data. Export shows past surplus, not a guarantee of future
+availability. The integration never changes heating settings.
 
 ## Local simulation
 
@@ -77,6 +126,7 @@ Then open `http://localhost:8000`. The port can be changed with the optional
 
 Simulation mode cycles through solar surplus, battery charging and discharge,
 grid import and export, Smart Meter outage/backup mode, and active Polestar charging.
+It also shows simulated Viessmann readings and hourly comparison data.
 It uses `instance/simulation.db` by default so test data cannot modify the live
 dashboard database. A badge in the header identifies the active scenario.
 

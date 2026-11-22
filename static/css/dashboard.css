@@ -430,7 +430,47 @@ body {
 
 .energy-card--car > i { color: #7cbfe5; }
 .energy-card--polestar > i { color: #87bdd1; }
+.energy-card--heating > i { color: #e7a874; }
 .energy-card[hidden] { display: none; }
+
+.viessmann-content { min-width: 0; }
+.viessmann-content .energy-value { font-size: clamp(1rem, 1.5vw, 1.3rem); white-space: normal; }
+.viessmann-content .energy-secondary { white-space: normal; }
+.viessmann-status { margin-top: 7px; color: #e7a874; font-size: 0.78rem; }
+.viessmann-connect { display: inline-block; margin-top: 8px; color: #e7a874; font-size: 0.85rem; }
+.viessmann-connect[hidden] { display: none; }
+
+.viessmann-history {
+    margin: 18px 0;
+    padding: 16px 18px;
+    border: 1px solid rgba(108, 131, 138, 0.2);
+    border-radius: 14px;
+    background: rgba(12, 17, 20, 0.96);
+    color: #b8c0bc;
+    text-align: left;
+}
+.viessmann-history[hidden] { display: none; }
+.viessmann-history summary { color: #e3e5e4; cursor: pointer; font-weight: 600; }
+.viessmann-history label { display: inline-block; margin-top: 14px; font-size: 0.85rem; }
+.viessmann-history select {
+    margin-left: 6px;
+    padding: 5px 8px;
+    border: 1px solid rgba(108, 131, 138, 0.4);
+    border-radius: 6px;
+    background: #111b1f;
+    color: #e3e5e4;
+}
+.viessmann-history p { color: #929895; font-size: 0.8rem; line-height: 1.4; }
+.viessmann-table-wrap { max-height: 360px; overflow: auto; }
+.viessmann-history table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+.viessmann-history th, .viessmann-history td {
+    padding: 8px 10px;
+    border-bottom: 1px solid rgba(108, 131, 138, 0.16);
+    text-align: right;
+    white-space: nowrap;
+}
+.viessmann-history th:first-child, .viessmann-history td:first-child { text-align: left; }
+.viessmann-history th { color: #929895; font-weight: 500; }
 
 .energy-label {
     margin-bottom: 4px;

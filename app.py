@@ -4,12 +4,15 @@ import os
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
-from flask import Flask, jsonify, render_template, send_from_directory
+from flask import Flask, jsonify, redirect, render_template, request, send_from_directory, url_for
+
+from site_time import as_utc, hourly_bounds, site_timezone
+from viessmann import DEFAULT_REDIRECT_URI, ViessmannError, ViessmannMonitor
 
 load_dotenv()
 
@@ -37,13 +40,17 @@ WATTPILOT_PASSWORD = os.environ.get("WATTPILOT_PASSWORD")
 POLESTAR_EMAIL = os.environ.get("POLESTAR_EMAIL")
 POLESTAR_PASSWORD = os.environ.get("POLESTAR_PASSWORD")
 POLESTAR_VIN = os.environ.get("POLESTAR_VIN")
+VIESSMANN_CLIENT_ID = os.environ.get("VIESSMANN_CLIENT_ID", "")
+VIESSMANN_REDIRECT_URI = os.environ.get("VIESSMANN_REDIRECT_URI") or DEFAULT_REDIRECT_URI
+SITE_TIMEZONE = site_timezone(os.environ.get("SITE_TIMEZONE"))
 
 
 class EnergyDatabase:
     """Persist daily energy totals and Wattpilot charging sessions in SQLite."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, site_zone=SITE_TIMEZONE):
         self.path = Path(path)
+        self.site_zone = site_zone
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
@@ -90,7 +97,31 @@ class EnergyDatabase:
                     bucket_start TEXT PRIMARY KEY,
                     energy_wh REAL NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS viessmann_samples (
+                    sample_at TEXT PRIMARY KEY,
+                    compressor_active INTEGER,
+                    hot_water_charging INTEGER,
+                    power_w REAL
+                );
             """)
+            self._migrate_history_timestamps(connection)
+
+    def _migrate_history_timestamps(self, connection):
+        connection.execute("BEGIN IMMEDIATE")
+        if connection.execute("PRAGMA user_version").fetchone()[0] != 0:
+            return
+        for table, key in (("energy_intervals", "bucket_start"),
+                           ("viessmann_samples", "sample_at")):
+            rows = connection.execute(f"SELECT {key} FROM {table}").fetchall()
+            updates = []
+            for (stamp,) in rows:
+                # Legacy wall times have no offset. A repeated hour uses the
+                # first occurrence because the original keys cannot separate it.
+                converted = as_utc(datetime.fromisoformat(stamp), self.site_zone).isoformat()
+                if converted != stamp:
+                    updates.append((converted, stamp))
+            connection.executemany(f"UPDATE {table} SET {key} = ? WHERE {key} = ?", updates)
+        connection.execute("PRAGMA user_version = 1")
 
     def load_day(self, day):
         with self.connect() as connection:
@@ -119,6 +150,7 @@ class EnergyDatabase:
             ))
 
     def add_interval(self, values, now):
+        now = as_utc(now, self.site_zone)
         bucket = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
         with self.connect() as connection:
             connection.execute("""
@@ -165,9 +197,9 @@ class EnergyDatabase:
         }
 
     def rolling_summaries(self, now=None):
-        now = now or datetime.now()
+        now = as_utc(now or datetime.now(UTC), self.site_zone)
         cutoff_24h = (now - timedelta(hours=24)).isoformat()
-        cutoff_7d = (now.date() - timedelta(days=6)).isoformat()
+        cutoff_7d = (now.astimezone(self.site_zone).date() - timedelta(days=6)).isoformat()
         columns = """
             COALESCE(SUM(used_wh), 0) AS used_wh,
             COALESCE(SUM(exported_wh), 0) AS exported_wh,
@@ -261,6 +293,104 @@ class EnergyDatabase:
                 "SELECT * FROM charging_sessions ORDER BY started_at DESC LIMIT ?", (limit,)
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def record_viessmann_sample(self, snapshot, now):
+        values = (snapshot.get("compressor_active"), snapshot.get("hot_water_charging"),
+                  snapshot.get("power_w"))
+        if all(value is None for value in values):
+            return
+        with self.connect() as connection:
+            connection.execute("""
+                INSERT INTO viessmann_samples
+                    (sample_at, compressor_active, hot_water_charging, power_w)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(sample_at) DO UPDATE SET
+                    compressor_active=excluded.compressor_active,
+                    hot_water_charging=excluded.hot_water_charging,
+                    power_w=excluded.power_w
+            """, (as_utc(now, self.site_zone).replace(microsecond=0).isoformat(), *values))
+
+    def viessmann_hourly_history(self, now=None, count=24):
+        bounds = hourly_bounds(now or datetime.now(UTC), count, self.site_zone)
+        if not bounds:
+            return []
+        hours_cte = "WITH hours(start_at, end_at) AS (VALUES " + ", ".join(
+            ["(?, ?)"] * len(bounds)
+        ) + ")"
+        params = [moment.isoformat() for pair in bounds for moment in pair]
+        with self.connect() as connection:
+            solar = connection.execute(hours_cte + """
+                SELECT start_at AS hour,
+                       SUM(solar_generated_wh) AS solar_wh,
+                       SUM(exported_wh) AS exported_wh, COUNT(*) AS buckets
+                FROM hours JOIN energy_intervals
+                    ON bucket_start >= start_at AND bucket_start < end_at
+                GROUP BY start_at
+            """, params).fetchall()
+            heating = connection.execute(hours_cte + """
+                SELECT start_at AS hour,
+                       AVG(power_w) AS power_w,
+                       COUNT(power_w) AS power_samples,
+                       COUNT(compressor_active) AS compressor_samples,
+                       SUM(compressor_active) AS compressor_active_samples,
+                       COUNT(hot_water_charging) AS hot_water_samples,
+                       SUM(hot_water_charging) AS hot_water_active_samples
+                FROM hours JOIN viessmann_samples
+                    ON sample_at >= start_at AND sample_at < end_at
+                GROUP BY start_at
+            """, params).fetchall()
+        solar_by_hour = {row["hour"]: row for row in solar}
+        heating_by_hour = {row["hour"]: row for row in heating}
+        hours = []
+        for hour, _ in bounds:
+            key = hour.isoformat()
+            solar_row = solar_by_hour.get(key)
+            heating_row = heating_by_hour.get(key)
+            hours.append({
+                "hour": hour.astimezone(self.site_zone).isoformat(),
+                "solar_kwh": round(solar_row["solar_wh"] / 1000, 3) if solar_row else None,
+                "exported_kwh": round(solar_row["exported_wh"] / 1000, 3) if solar_row else None,
+                "solar_buckets": solar_row["buckets"] if solar_row else 0,
+                "average_power_w": round(heating_row["power_w"], 1)
+                if heating_row and heating_row["power_w"] is not None else None,
+                "power_samples": heating_row["power_samples"] if heating_row else 0,
+                "compressor_samples": heating_row["compressor_samples"] if heating_row else 0,
+                "compressor_active_samples": (heating_row["compressor_active_samples"] or 0)
+                if heating_row else 0,
+                "hot_water_samples": heating_row["hot_water_samples"] if heating_row else 0,
+                "hot_water_active_samples": (heating_row["hot_water_active_samples"] or 0)
+                if heating_row else 0,
+            })
+        return hours
+
+
+def viessmann_hourly_profile(hours):
+    """Compare readings from the same completed site hours in the past week."""
+    profile = []
+    paired_hours = [
+        row for row in hours[:-1] if row["solar_buckets"] and (
+            row["power_samples"] or row["compressor_samples"] or row["hot_water_samples"]
+        )
+    ]
+    for clock_hour in range(24):
+        matching = [row for row in paired_hours if int(row["hour"][11:13]) == clock_hour]
+        power_samples = sum(row["power_samples"] for row in matching)
+        power_total = sum(row["average_power_w"] * row["power_samples"] for row in matching
+                          if row["average_power_w"] is not None)
+        profile.append({
+            "hour": f"{clock_hour:02}:00",
+            "solar_kwh": round(sum(row["solar_kwh"] for row in matching) / len(matching), 3)
+            if matching else None,
+            "exported_kwh": round(sum(row["exported_kwh"] for row in matching) / len(matching), 3)
+            if matching else None,
+            "paired_hours": len(matching),
+            "average_power_w": round(power_total / power_samples, 1) if power_samples else None,
+            "compressor_samples": sum(row["compressor_samples"] for row in matching),
+            "compressor_active_samples": sum(row["compressor_active_samples"] for row in matching),
+            "hot_water_samples": sum(row["hot_water_samples"] for row in matching),
+            "hot_water_active_samples": sum(row["hot_water_active_samples"] for row in matching),
+        })
+    return profile
 
 
 class WattpilotMonitor:
@@ -424,7 +554,7 @@ class DailyEnergyTracker:
         self.database = database
         self.legacy_state_file = Path(legacy_state_file) if legacy_state_file else None
         self.lock = threading.Lock()
-        self.day = datetime.now().date().isoformat()
+        self.day = datetime.now(self.database.site_zone).date().isoformat()
         self.used_wh = 0.0
         self.exported_wh = 0.0
         self.imported_wh = 0.0
@@ -475,7 +605,7 @@ class DailyEnergyTracker:
         self.last_saved_at = now
 
     def update(self, load_w, grid_w, pv_w, battery_w, now=None):
-        now = now or datetime.now()
+        now = as_utc(now or datetime.now(UTC), self.database.site_zone)
         used_w = abs(float(load_w))
         exported_w = max(0.0, -float(grid_w))
         imported_w = max(0.0, float(grid_w))
@@ -485,7 +615,7 @@ class DailyEnergyTracker:
         direct_solar_w = min(used_w, max(0.0, solar_w - exported_w - battery_charging_w))
 
         with self.lock:
-            today = now.date().isoformat()
+            today = now.astimezone(self.database.site_zone).date().isoformat()
             if today != self.day:
                 self.day = today
                 self.used_wh = 0.0
@@ -694,6 +824,23 @@ class SimulationMonitor:
             "estimated_value": 0,
         }
 
+    def viessmann_hourly_history(self, count=24):
+        hours = []
+        for start, _ in hourly_bounds(datetime.now(UTC), count, SITE_TIMEZONE):
+            hour = start.astimezone(SITE_TIMEZONE)
+            solar = max(0, 4.0 - abs(hour.hour - 13) * 0.6)
+            compressor_active = 8 if hour.hour in (5, 6, 11, 12, 18, 19) else 2
+            hot_water_active = 6 if hour.hour in (6, 12) else 0
+            hours.append({
+                "hour": hour.isoformat(), "solar_kwh": round(solar, 2),
+                "exported_kwh": round(max(0, solar - 2.1), 2), "solar_buckets": 12,
+                "average_power_w": round(compressor_active / 12 * 2400),
+                "power_samples": 12,
+                "compressor_samples": 12, "compressor_active_samples": compressor_active,
+                "hot_water_samples": 12, "hot_water_active_samples": hot_water_active,
+            })
+        return hours
+
     def snapshot(self):
         elapsed = time.monotonic() - self.started_at
         phase = elapsed % self.CYCLE_SECONDS
@@ -756,6 +903,27 @@ class SimulationMonitor:
                 "updated_at": datetime.now().isoformat(),
                 "vin_suffix": "2022",
             },
+            "viessmann": {
+                "configured": True,
+                "connected": True,
+                "authorization_required": False,
+                "message": "Simulated",
+                "model": "Simulated heat pump",
+                "updated_at": datetime.now().isoformat(),
+                "outside_temp_c": 8.4,
+                "hot_water_temp_c": 47.2,
+                "supply_temp_c": 33.1,
+                "room_temp_c": 21.0,
+                "heating_mode": "dhwAndHeating",
+                "compressor_active": phase < 32,
+                "hot_water_charging": phase < 16,
+                "power_w": 1800 if phase < 32 else 0,
+                "energy_today_kwh": 4.6,
+                "heating_today_kwh": 3.1,
+                "hot_water_today_kwh": 1.5,
+                "compressor_heating_week_kwh": 15.4,
+                "compressor_hot_water_week_kwh": 8.2,
+            },
         }
 
 
@@ -763,11 +931,16 @@ database = EnergyDatabase(DATABASE_FILE)
 daily_energy = DailyEnergyTracker(database, ENERGY_STATE_FILE)
 if SIMULATION_MODE:
     simulation_monitor = SimulationMonitor()
-    wattpilot = polestar = solar_monitor = None
+    wattpilot = polestar = viessmann = solar_monitor = None
 else:
     simulation_monitor = None
     wattpilot = WattpilotMonitor(WATTPILOT_IP, WATTPILOT_PASSWORD, database)
     polestar = PolestarMonitor(POLESTAR_EMAIL, POLESTAR_PASSWORD, POLESTAR_VIN)
+    viessmann = ViessmannMonitor(
+        VIESSMANN_CLIENT_ID, VIESSMANN_REDIRECT_URI,
+        Path(app.instance_path) / "viessmann_tokens.json",
+        sample_recorder=database.record_viessmann_sample,
+    )
     solar_monitor = SolarMonitor(daily_energy)
 
 
@@ -811,6 +984,9 @@ def service_worker():
 def data():
     d = simulation_monitor.snapshot() if SIMULATION_MODE else solar_monitor.snapshot()
 
+    if not SIMULATION_MODE:
+        d["viessmann"] = viessmann.snapshot()
+
     if "error" in d:
         return jsonify(d)
 
@@ -827,6 +1003,50 @@ def data():
     return jsonify(d)
 
 
+@app.route("/viessmann/connect")
+def viessmann_connect():
+    if SIMULATION_MODE or viessmann is None:
+        return "Viessmann authorization is unavailable in simulation mode.", 404
+    if request.remote_addr not in {"127.0.0.1", "::1"}:
+        return "Connect Viessmann from the computer running the dashboard.", 403
+    try:
+        origin = viessmann.authorization_origin()
+        if request.host_url.rstrip("/") != origin:
+            return redirect(f"{origin}/viessmann/connect")
+        state, authorization_url = viessmann.begin_authorization()
+    except ViessmannError as error:
+        return str(error), 400
+    response = redirect(authorization_url)
+    response.set_cookie("viessmann_oauth_state", state, max_age=600, httponly=True,
+                        samesite="Lax", path="/viessmann/callback")
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+@app.route("/viessmann/callback")
+def viessmann_callback():
+    if SIMULATION_MODE or viessmann is None:
+        return "Viessmann authorization is unavailable in simulation mode.", 404
+    if request.remote_addr not in {"127.0.0.1", "::1"}:
+        return "Connect Viessmann from the computer running the dashboard.", 403
+    try:
+        viessmann.finish_authorization(
+            request.args.get("state"), request.cookies.get("viessmann_oauth_state"),
+            request.args.get("code"), denied=bool(request.args.get("error")),
+        )
+        response = redirect(url_for("index"))
+    except (ViessmannError, OSError) as error:
+        message = str(error) if isinstance(error, ViessmannError) else "Could not save Viessmann tokens."
+        if not isinstance(error, ViessmannError) or error.reauthorize:
+            viessmann._set_error(message, reauthorize=True)
+        response = app.make_response((f"{message} Return to the dashboard and try again.", 400))
+    response.delete_cookie("viessmann_oauth_state", path="/viessmann/callback")
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
 @app.route("/history/daily")
 def daily_history():
     return jsonify(database.daily_history())
@@ -835,6 +1055,13 @@ def daily_history():
 @app.route("/history/charging")
 def charging_history():
     return jsonify(database.charging_history())
+
+
+@app.route("/history/viessmann")
+def viessmann_history():
+    hours = (simulation_monitor.viessmann_hourly_history(count=169) if SIMULATION_MODE
+             else database.viessmann_hourly_history(count=169))
+    return jsonify({"hours": hours[-24:], "hourly_profile": viessmann_hourly_profile(hours)})
 
 
 if __name__ == "__main__":

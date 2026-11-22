@@ -23,9 +23,12 @@ SETTING_ORDER = (
     "WATTPILOT_IP",
     "WATTPILOT_PASSWORD",
     "DATABASE_PATH",
+    "SITE_TIMEZONE",
     "POLESTAR_EMAIL",
     "POLESTAR_PASSWORD",
     "POLESTAR_VIN",
+    "VIESSMANN_CLIENT_ID",
+    "VIESSMANN_REDIRECT_URI",
     "SIMULATION_MODE",
     "SIMULATION_DATABASE_PATH",
     "HOST",
@@ -38,6 +41,7 @@ COMMENTS = {
     "WATTPILOT_IP": "Optional Wattpilot",
     "DATABASE_PATH": "Storage",
     "POLESTAR_EMAIL": "Optional Polestar",
+    "VIESSMANN_CLIENT_ID": "Optional Viessmann",
     "SIMULATION_MODE": "Simulation",
     "HOST": "Local web server",
 }
@@ -238,6 +242,25 @@ def configure() -> None:
         values["POLESTAR_PASSWORD"] = ""
         values["POLESTAR_VIN"] = ""
 
+    viessmann_enabled = prompt_bool(
+        "Configure Viessmann", bool(values.get("VIESSMANN_CLIENT_ID"))
+    )
+    if viessmann_enabled:
+        values["VIESSMANN_CLIENT_ID"] = prompt_value(
+            "Viessmann developer client ID", values.get("VIESSMANN_CLIENT_ID", "")
+        )
+        values["VIESSMANN_REDIRECT_URI"] = prompt_value(
+            "Viessmann redirect URI (must match your developer client)",
+            values.get("VIESSMANN_REDIRECT_URI")
+            or "http://localhost:8000/viessmann/callback",
+        )
+    else:
+        values["VIESSMANN_CLIENT_ID"] = ""
+        values["VIESSMANN_REDIRECT_URI"] = (
+            values.get("VIESSMANN_REDIRECT_URI")
+            or "http://localhost:8000/viessmann/callback"
+        )
+
     if prompt_bool("Configure advanced paths and web-server settings", False):
         values["DATABASE_PATH"] = prompt_value(
             "Database path", values.get("DATABASE_PATH", "instance/solar_dashboard.db")
@@ -268,6 +291,7 @@ def configure() -> None:
     print(f"  Mode: {'simulation' if simulation else 'live inverter'}")
     print(f"  Wattpilot: {'enabled' if wattpilot_enabled else 'disabled'}")
     print(f"  Polestar: {'enabled' if polestar_enabled else 'disabled'}")
+    print(f"  Viessmann: {'enabled' if viessmann_enabled else 'disabled'}")
     print(f"  Dashboard: http://{values['HOST']}:{values['PORT']}")
 
     if not prompt_bool("Save these settings", True):

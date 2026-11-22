@@ -162,6 +162,20 @@
                 <div id="polestar-card-status" class="car-summary">Status unavailable</div>
             </div>
         </article>
+        <article id="viessmann-card" class="energy-card energy-card--heating" hidden>
+            <i class="fas fa-temperature-half" aria-hidden="true"></i>
+            <div class="viessmann-content">
+                <div id="viessmann-model" class="energy-label">Viessmann heating</div>
+                <div id="viessmann-water" class="energy-value">Hot water: -- °C</div>
+                <div id="viessmann-temperatures" class="energy-secondary">Supply: -- · Outside: --</div>
+                <div id="viessmann-power" class="energy-secondary">Electrical power: --</div>
+                <div id="viessmann-energy-breakdown" class="energy-secondary" hidden></div>
+                <div id="viessmann-compressor-week" class="energy-secondary" hidden></div>
+                <div id="viessmann-operation" class="energy-secondary">Compressor: --</div>
+                <div id="viessmann-status" class="viessmann-status" role="status">Connecting</div>
+                <a id="viessmann-connect" class="viessmann-connect" href="/viessmann/connect" hidden>Connect Viessmann</a>
+            </div>
+        </article>
         <article class="energy-card energy-card--autarky">
             <i class="fas fa-leaf" aria-hidden="true"></i>
             <div>
@@ -172,6 +186,29 @@
         </article>
     </aside>
     </div>
+    <section id="viessmann-history" class="viessmann-history" hidden>
+        <details id="viessmann-history-details">
+            <summary>Heat pump and solar comparison</summary>
+            <label for="viessmann-history-period">Period:</label>
+            <select id="viessmann-history-period">
+                <option value="day">Last 24 hours</option>
+                <option value="week">Seven-day hourly profile</option>
+            </select>
+            <p>Times are local to the site. The weekly profile only uses completed hours with both solar and heat pump readings. Brackets show how many hours overlap.</p>
+            <p>Solar and export are recorded energy. Heat pump power is an average of available samples.</p>
+            <p>Activity shows samples on / samples received, not exact running time. Viessmann readings may be delayed. Partial hours and outages reduce solar totals.</p>
+            <div class="viessmann-table-wrap">
+                <table>
+                    <thead><tr>
+                        <th scope="col">Hour</th><th scope="col">Solar</th><th scope="col">Export</th>
+                        <th scope="col">Pump power</th><th scope="col">Compressor on</th>
+                        <th scope="col">Hot water on</th>
+                    </tr></thead>
+                    <tbody id="viessmann-history-rows"></tbody>
+                </table>
+            </div>
+        </details>
+    </section>
     <p class="energy-note">Calculated from realtime samples while the application is running. Seven-day values include today and the previous six calendar days.</p>
 </main>
 

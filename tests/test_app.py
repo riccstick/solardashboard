@@ -284,6 +284,7 @@ class ApiAndRouteTests(unittest.TestCase):
         service_worker = response.get_data(as_text=True)
         self.assertIn('"/app-assets/offline.html"', service_worker)
         self.assertIn('url.pathname === "/data"', service_worker)
+        self.assertIn('url.pathname.startsWith("/viessmann/")', service_worker)
 
 
 class MacLauncherTests(unittest.TestCase):
