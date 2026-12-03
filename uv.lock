@@ -732,7 +732,7 @@ requires-dist = [
     { name = "flask", specifier = ">=3.1.0" },
     { name = "python-dotenv", specifier = ">=1.1.0" },
     { name = "requests", specifier = ">=2.32.0" },
-    { name = "unofficial-polestar-api", git = "https://github.com/kildahldev/unofficial-polestar-api.git?rev=634b29c4aae3199e1cf66c9f2a304d803170c517" },
+    { name = "unofficial-polestar-api", specifier = "==0.3.3" },
     { name = "urllib3", marker = "python_full_version < '3.10'", specifier = "<2" },
     { name = "wattpilot-api", specifier = ">=1.4.0" },
 ]
@@ -763,11 +763,15 @@ wheels = [
 
 [[package]]
 name = "unofficial-polestar-api"
-version = "0.3.1"
-source = { git = "https://github.com/kildahldev/unofficial-polestar-api.git?rev=634b29c4aae3199e1cf66c9f2a304d803170c517#634b29c4aae3199e1cf66c9f2a304d803170c517" }
+version = "0.3.3"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "grpclib" },
     { name = "httpx" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/de/32/68364b1367f58950ff4dbb8bdc03de454c86404985f6bb4e3caac50e51ae/unofficial_polestar_api-0.3.3.tar.gz", hash = "sha256:42a424523c068c1f76ab451ca69731722e80bb1a3f0d3ebbf1c025b83d2925ac", size = 703864, upload-time = "2026-11-27T12:27:13.568Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6f/09/43f2b68b94623d1e6433ee8e6617bc34f468b0a595d7572eab8c7e4bf3da/unofficial_polestar_api-0.3.3-py3-none-any.whl", hash = "sha256:c21fb5cf8db7d22b4fcf77951f354d9cbafa34ded6ad5331c7f73adbcd3a5ce2", size = 66544, upload-time = "2026-11-27T12:27:11.744Z" },
 ]
 
 [[package]]

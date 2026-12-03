@@ -94,9 +94,13 @@ function updateCar(wattpilot, polestar) {
             polestar?.connected && Number.isFinite(soc) ? `${soc.toFixed(0)} %` : "-- %";
         document.getElementById("polestar-card-range").textContent =
             `Range: ${polestar?.connected && Number.isFinite(range) ? range.toFixed(0) : "--"} km`;
-        document.getElementById("polestar-card-status").textContent = polestar?.connected
-            ? `Status: ${polestar.charging_status || "Connected"}`
-            : "Polestar data unavailable";
+        let status = "Polestar data unavailable";
+        if (polestar?.verification_required) {
+            status = "Sign in at polestar.com and complete verification. The dashboard retries hourly.";
+        } else if (polestar?.connected) {
+            status = `Status: ${polestar.charging_status || "Connected"}`;
+        }
+        document.getElementById("polestar-card-status").textContent = status;
     }
     document.getElementById("polestar-soc").textContent = Number.isFinite(soc)
         ? `${soc.toFixed(0)}%`

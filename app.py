@@ -475,6 +475,8 @@ class WattpilotMonitor:
 class PolestarMonitor:
     """Poll read-only Polestar 2 battery telemetry from the Polestar cloud."""
 
+    MFA_RETRY_INTERVAL = 3600
+
     def __init__(self, email, password, vin=None, interval=600):
         self.email = email
         self.password = password
@@ -490,6 +492,7 @@ class PolestarMonitor:
 
     async def _poll_loop(self):
         from polestar_api import PolestarApi
+        from polestar_api.exceptions import MfaRequiredError
 
         while True:
             try:
@@ -515,12 +518,21 @@ class PolestarMonitor:
                     }
                     with self.lock:
                         self.data = snapshot
+            except MfaRequiredError:
+                with self.lock:
+                    self.data.pop("error", None)
+                    self.data.update({"connected": False, "verification_required": True})
             except Exception as error:
                 with self.lock:
                     previous = dict(self.data)
                     previous.update({"configured": True, "connected": False, "error": str(error)})
                     self.data = previous
-            await asyncio.sleep(self.interval)
+            with self.lock:
+                retry_interval = (
+                    max(self.interval, self.MFA_RETRY_INTERVAL)
+                    if self.data.get("verification_required") else self.interval
+                )
+            await asyncio.sleep(retry_interval)
 
     @staticmethod
     def _number(value, *names):

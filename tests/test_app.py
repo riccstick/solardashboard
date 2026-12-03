@@ -4,7 +4,10 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
+
+from polestar_api.exceptions import MfaRequiredError
+from polestar_api.models.battery import Battery
 
 # Importing app.py normally starts the hardware monitor threads. Simulation mode
 # keeps unit tests hermetic and avoids network access.
@@ -145,6 +148,44 @@ class DailyEnergyTrackerTests(unittest.TestCase):
 
         self.assertEqual(result["energy_used_today_kwh"], 0.0)
         self.assertEqual(result["energy_imported_today_kwh"], 0.0)
+
+
+class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_verification_backs_off_until_a_successful_poll(self):
+        class StopPolling(Exception):
+            pass
+
+        with patch.object(dashboard.threading.Thread, "start"):
+            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        car = Mock(vin="test-car", get_battery=AsyncMock(return_value=Battery(charge_level=57)))
+        connected_api = Mock(get_vehicles=AsyncMock(return_value=[car]))
+        snapshots = []
+
+        async def record_poll(_delay):
+            snapshots.append(monitor.snapshot())
+            if len(snapshots) == 4:
+                raise StopPolling
+
+        with (patch("polestar_api.PolestarApi") as client,
+              patch.object(dashboard.asyncio, "sleep", side_effect=record_poll) as sleep):
+            client.return_value.__aenter__.side_effect = [
+                OSError("Temporary network failure"),
+                MfaRequiredError("Provider details"),
+                OSError("Temporary network failure"),
+                connected_api,
+            ]
+            with self.assertRaises(StopPolling):
+                await monitor._poll_loop()
+
+        self.assertEqual(sleep.await_args_list, [call(600), call(3600), call(3600), call(600)])
+        self.assertFalse(snapshots[0].get("verification_required"))
+        self.assertTrue(snapshots[1]["verification_required"])
+        self.assertFalse(snapshots[1]["connected"])
+        self.assertNotIn("error", snapshots[1])
+        self.assertTrue(snapshots[2]["verification_required"])
+        self.assertFalse(snapshots[3].get("verification_required"))
+        self.assertTrue(snapshots[3]["connected"])
+        self.assertEqual(snapshots[3]["soc"], 57)
 
 
 class ApiAndRouteTests(unittest.TestCase):

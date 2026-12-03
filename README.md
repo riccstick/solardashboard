@@ -71,6 +71,10 @@ Polestar settings are optional. When configured, the dashboard fetches the
 vehicle battery level and estimated range every ten minutes through the
 `unofficial-polestar-api` package. It uses read-only, short-lived cloud polls;
 `POLESTAR_VIN` is optional when the account contains only one vehicle.
+If the dashboard asks for verification, sign in at polestar.com with the same
+Polestar ID and complete the prompt. Login retries slow to once an hour until
+the dashboard reconnects. Restart the dashboard after verification to retry
+sooner.
 
 ### Viessmann heating
 
