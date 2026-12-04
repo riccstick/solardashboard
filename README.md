@@ -101,20 +101,16 @@ the registered redirect URI, and the destination port must match the Pi's
 dashboard. You can close the tunnel after authorization.
 
 The integration reads the first heating device and polls every five minutes.
-The card shows supported temperatures, compressor status, hot-water charging,
-and electrical power or energy for heating and hot water when provided by the
-device and API plan. Some models expose only compressor 0's weekly energy.
-Some Vitocal 300-G gateways [do not expose electrical consumption](https://community.viessmann.de/t5/The-Viessmann-API/Energy-consumption-for-Viessmann-heat-pump-300G/td-p/289425).
-Missing values are shown as unavailable rather than estimated. A separate
-electricity meter is needed to measure consumption when the API omits it.
+The dashboard header shows the outside temperature when available. The heat
+pump card shows the hot-water temperature and the last reported activity.
+“Likely heating the house” means the compressor was running and the hot-water
+cycle was off. The API does not directly confirm space heating, and cloud
+readings may be delayed.
 
-The comparison shows the last 24 hours and a seven-day hourly profile of solar production and grid export alongside heat
-pump power and observed compressor/hot-water activity. Activity is a count of
-polls, not measured runtime, and the cloud readings may be delayed. The weekly
-profile only uses completed hours with both solar data and heat pump readings.
-It shows how many hours overlap. Solar totals cover only periods when the dashboard
-collected inverter data. Export shows past surplus, not a guarantee of future
-availability. The integration never changes heating settings.
+History collection continues. The `/history/viessmann` endpoint still returns
+hourly solar, export, and heat pump data for analysis. Activity counts are
+polls, not measured runtime. Some Vitocal 300-G gateways [do not expose electrical consumption](https://community.viessmann.de/t5/The-Viessmann-API/Energy-consumption-for-Viessmann-heat-pump-300G/td-p/289425).
+The integration never changes heating settings.
 
 ## Local simulation
 
@@ -130,7 +126,7 @@ Then open `http://localhost:8000`. The port can be changed with the optional
 
 Simulation mode cycles through solar surplus, battery charging and discharge,
 grid import and export, Smart Meter outage/backup mode, and active Polestar charging.
-It also shows simulated Viessmann readings and hourly comparison data.
+It also shows simulated outside temperature and heat pump activity.
 It uses `instance/simulation.db` by default so test data cannot modify the live
 dashboard database. A badge in the header identifies the active scenario.
 

@@ -15,7 +15,7 @@
     <link rel="icon" href="{{ url_for('app_asset', filename='icons/icon-192.png') }}" sizes="192x192">
     <link rel="apple-touch-icon" href="{{ url_for('app_asset', filename='icons/apple-touch-icon.png') }}">
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=7) }}">
     <link rel="stylesheet" href="{{ url_for('app_asset', filename='pwa.css') }}">
 </head>
 
@@ -29,9 +29,15 @@
             <span id="connection-status" class="connection-status" role="status" hidden>Offline</span>
             <button id="install-app" class="install-app" type="button" hidden>Install app</button>
         </div>
-        <div class="clock">
-            <div id="clock-time"></div>
-            <div id="clock-date"></div>
+        <div class="header-readouts">
+            <div id="outside-temperature" class="outside-temperature" hidden>
+                <span>Outside</span>
+                <strong id="outside-temperature-value"></strong>
+            </div>
+            <div class="clock">
+                <div id="clock-time"></div>
+                <div id="clock-date"></div>
+            </div>
         </div>
     </header>
 
@@ -136,7 +142,7 @@
         </div>
     </section>
 
-    <aside class="daily-energy daily-energy--right" aria-label="Home, car, and efficiency totals">
+    <aside class="daily-energy daily-energy--right" aria-label="Home, car, heat pump, and efficiency">
         <article class="energy-card energy-card--used">
             <i class="fas fa-house" aria-hidden="true"></i>
             <div>
@@ -162,17 +168,17 @@
                 <div id="polestar-card-status" class="car-summary">Status unavailable</div>
             </div>
         </article>
-        <article id="viessmann-card" class="energy-card energy-card--heating" hidden>
-            <i class="fas fa-temperature-half" aria-hidden="true"></i>
+        <article id="viessmann-card" class="energy-card energy-card--heating" aria-label="Heat pump" hidden>
+            <i class="fas fa-fire-flame-simple" aria-hidden="true"></i>
             <div class="viessmann-content">
-                <div id="viessmann-model" class="energy-label">Viessmann heating</div>
-                <div id="viessmann-water" class="energy-value">Hot water: -- °C</div>
-                <div id="viessmann-temperatures" class="energy-secondary">Supply: -- · Outside: --</div>
-                <div id="viessmann-power" class="energy-secondary">Electrical power: --</div>
-                <div id="viessmann-energy-breakdown" class="energy-secondary" hidden></div>
-                <div id="viessmann-compressor-week" class="energy-secondary" hidden></div>
-                <div id="viessmann-operation" class="energy-secondary">Compressor: --</div>
-                <div id="viessmann-status" class="viessmann-status" role="status">Connecting</div>
+                <div id="viessmann-model" class="energy-label">Viessmann heat pump</div>
+                <div id="viessmann-tank" class="viessmann-tank" hidden>
+                    <span id="viessmann-water-label">Hot water</span>
+                    <strong id="viessmann-water" class="energy-value"></strong>
+                </div>
+                <div id="viessmann-activity" class="viessmann-activity" data-state="unknown" role="status">Activity unavailable</div>
+                <div id="viessmann-status" class="viessmann-status" role="status"></div>
+                <div id="viessmann-fetched" class="viessmann-fetched" hidden></div>
                 <a id="viessmann-connect" class="viessmann-connect" href="/viessmann/connect" hidden>Connect Viessmann</a>
             </div>
         </article>
@@ -186,33 +192,10 @@
         </article>
     </aside>
     </div>
-    <section id="viessmann-history" class="viessmann-history" hidden>
-        <details id="viessmann-history-details">
-            <summary>Heat pump and solar comparison</summary>
-            <label for="viessmann-history-period">Period:</label>
-            <select id="viessmann-history-period">
-                <option value="day">Last 24 hours</option>
-                <option value="week">Seven-day hourly profile</option>
-            </select>
-            <p>Times are local to the site. The weekly profile only uses completed hours with both solar and heat pump readings. Brackets show how many hours overlap.</p>
-            <p>Solar and export are recorded energy. Heat pump power is an average of available samples.</p>
-            <p>Activity shows samples on / samples received, not exact running time. Viessmann readings may be delayed. Partial hours and outages reduce solar totals.</p>
-            <div class="viessmann-table-wrap">
-                <table>
-                    <thead><tr>
-                        <th scope="col">Hour</th><th scope="col">Solar</th><th scope="col">Export</th>
-                        <th scope="col">Pump power</th><th scope="col">Compressor on</th>
-                        <th scope="col">Hot water on</th>
-                    </tr></thead>
-                    <tbody id="viessmann-history-rows"></tbody>
-                </table>
-            </div>
-        </details>
-    </section>
     <p class="energy-note">Calculated from realtime samples while the application is running. Seven-day values include today and the previous six calendar days.</p>
 </main>
 
-<script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+<script src="{{ url_for('static', filename='js/dashboard.js', v=7) }}"></script>
 <script src="{{ url_for('app_asset', filename='pwa.js') }}"></script>
 
 </body>

@@ -295,6 +295,20 @@ class ApiAndRouteTests(unittest.TestCase):
         self.assertIn('src="/app-assets/pwa.js"', html)
         self.assertIn('id="install-app"', html)
 
+    def test_index_separates_outside_temperature_from_heat_pump_card(self):
+        with dashboard.app.test_client() as client:
+            response = client.get("/")
+        html = response.get_data(as_text=True)
+        header, content = html.split("</header>", 1)
+        self.assertIn('id="outside-temperature-value"', header)
+        self.assertNotIn('id="outside-temperature-value"', content)
+        self.assertIn('id="viessmann-water"', content)
+        self.assertIn('id="viessmann-activity"', content)
+        self.assertIn('id="viessmann-status" class="viessmann-status" role="status"', content)
+        self.assertIn('id="viessmann-fetched" class="viessmann-fetched" hidden', content)
+        self.assertNotIn('id="viessmann-power"', content)
+        self.assertNotIn('id="viessmann-history"', content)
+
     def test_pwa_static_assets_are_available(self):
         assets = (
             ("/app-assets/icons/icon-192.png", "image/png"),

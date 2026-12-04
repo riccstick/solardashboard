@@ -41,3 +41,6 @@ jobs:
 
       - name: Run unit tests
         run: uv run --frozen python -m unittest discover -v
+
+      - name: Run dashboard JavaScript tests
+        run: node --test tests/test_dashboard.cjs

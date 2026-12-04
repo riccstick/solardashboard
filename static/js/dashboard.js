@@ -13,6 +13,9 @@ const FLOW_CONFIG = {
 
 const flowState = new Map();
 let flowPaths = {};
+let latestViessmann;
+let nextDataPoll = 0;
+let lastHandledDataPoll = 0;
 
 function numberFromPower(value) {
     if (typeof value === "number") return Number.isFinite(value) ? value : 0;
@@ -116,103 +119,59 @@ function optionalNumber(value) {
     return Number.isFinite(result) ? result : null;
 }
 
+function heatPumpActivity(viessmann) {
+    if (viessmann.connected) {
+        if (viessmann.hot_water_charging === true) return ["water", "Hot-water cycle active"];
+        if (viessmann.hot_water_charging === false) {
+            if (viessmann.compressor_active === true) return ["heating", "Likely heating the house"];
+            if (viessmann.compressor_active === false) return ["off", "Compressor off"];
+        }
+        if (viessmann.compressor_active === true) return ["running", "Compressor running · mode unknown"];
+    }
+    return ["unknown", "Activity unavailable"];
+}
+
 function updateViessmann(viessmann) {
+    const outside = document.getElementById("outside-temperature");
     const card = document.getElementById("viessmann-card");
-    const history = document.getElementById("viessmann-history");
+    const activity = document.getElementById("viessmann-activity");
+    const fetched = document.getElementById("viessmann-fetched");
+    if (!outside || !card || !activity || !fetched) return;
+
     const configured = Boolean(viessmann?.configured);
+    const connected = configured && viessmann.connected;
+    const outsideTemp = connected ? optionalNumber(viessmann.outside_temp_c) : null;
+    outside.hidden = outsideTemp === null;
+    if (outsideTemp !== null) {
+        document.getElementById("outside-temperature-value").textContent = `${outsideTemp.toFixed(1)} °C`;
+    }
     card.hidden = !configured;
-    history.hidden = !configured;
     if (!configured) return;
 
-    const temperature = (value) => {
-        const number = optionalNumber(value);
-        return number === null ? "--" : `${number.toFixed(1)} °C`;
-    };
-    const activity = (value) => value === true ? "On" : value === false ? "Off" : "--";
-    const power = optionalNumber(viessmann.power_w);
-    const energy = optionalNumber(viessmann.energy_today_kwh);
-    document.getElementById("viessmann-model").textContent = viessmann.model || "Viessmann heating";
-    document.getElementById("viessmann-water").textContent =
-        `Hot water: ${temperature(viessmann.hot_water_temp_c)}`;
-    document.getElementById("viessmann-temperatures").textContent =
-        `Supply: ${temperature(viessmann.supply_temp_c)} · Outside: ${temperature(viessmann.outside_temp_c)}`;
-    const powerText = power === null
-        ? "Electrical power: not reported"
-        : `Electrical power: ${formatDisplayPower(power)}`;
-    document.getElementById("viessmann-power").textContent =
-        `${powerText}${energy === null ? "" : ` · Today: ${energy.toFixed(2)} kWh`}`;
-    const heatingToday = optionalNumber(viessmann.heating_today_kwh);
-    const waterToday = optionalNumber(viessmann.hot_water_today_kwh);
-    const heatingWeek = optionalNumber(viessmann.compressor_heating_week_kwh);
-    const waterWeek = optionalNumber(viessmann.compressor_hot_water_week_kwh);
-    const formatKwh = (value) => value === null ? "--" : `${value.toFixed(2)} kWh`;
-    const breakdown = document.getElementById("viessmann-energy-breakdown");
-    breakdown.hidden = heatingToday === null && waterToday === null;
-    breakdown.textContent = `Today · Heating: ${formatKwh(heatingToday)} · Hot water: ${formatKwh(waterToday)}`;
-    const week = document.getElementById("viessmann-compressor-week");
-    week.hidden = heatingWeek === null && waterWeek === null;
-    week.textContent = `Compressor 0 this week · Heating: ${formatKwh(heatingWeek)} · Hot water: ${formatKwh(waterWeek)}`;
-    document.getElementById("viessmann-operation").textContent =
-        `Compressor: ${activity(viessmann.compressor_active)} · Hot water: ${activity(viessmann.hot_water_charging)}`;
-    let status = viessmann.message || "Viessmann data unavailable";
-    if (viessmann.updated_at) {
-        const updated = new Date(viessmann.updated_at);
-        if (!Number.isNaN(updated.getTime())) {
-            status += ` · Fetched ${updated.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
-        }
+    document.getElementById("viessmann-model").textContent = viessmann.model || "Viessmann heat pump";
+    const waterTemp = optionalNumber(viessmann.hot_water_temp_c);
+    document.getElementById("viessmann-tank").hidden = waterTemp === null;
+    if (waterTemp !== null) {
+        document.getElementById("viessmann-water-label").textContent =
+            connected ? "Hot water" : "Hot water · last reading";
+        document.getElementById("viessmann-water").textContent = `${waterTemp.toFixed(1)} °C`;
     }
-    document.getElementById("viessmann-status").textContent = status;
+
+    const [state, label] = heatPumpActivity(viessmann);
+    activity.dataset.state = state;
+    if (activity.textContent !== label) activity.textContent = label;
+
+    const status = document.getElementById("viessmann-status");
+    const message = viessmann.message === "Connected" ? "" : viessmann.message;
+    const statusText = message || (viessmann.authorization_required
+        ? "Connect Viessmann to restore readings"
+        : connected ? "" : "Viessmann data unavailable");
+    if (status.textContent !== statusText) status.textContent = statusText;
+    const updated = viessmann.updated_at ? new Date(viessmann.updated_at) : null;
+    fetched.hidden = !updated || Number.isNaN(updated.getTime());
+    fetched.textContent = fetched.hidden ? ""
+        : `Last fetched ${updated.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
     document.getElementById("viessmann-connect").hidden = !viessmann.authorization_required;
-}
-
-function formatSiteHour(value) {
-    const date = new Date(`${value.slice(0, 19)}Z`);
-    if (Number.isNaN(date.getTime())) return "--";
-    const label = date.toLocaleString([], {
-        timeZone: "UTC", weekday: "short", hour: "2-digit", minute: "2-digit",
-    });
-    const offset = value.slice(19);
-    return offset ? `${label} UTC${offset}` : label;
-}
-
-async function updateViessmannHistory() {
-    const details = document.getElementById("viessmann-history-details");
-    if (!details.open) return;
-    const rows = document.getElementById("viessmann-history-rows");
-    try {
-        const response = await fetch("/history/viessmann", { cache: "no-store" });
-        if (!response.ok) throw new Error("History unavailable");
-        const data = await response.json();
-        const weekly = document.getElementById("viessmann-history-period").value === "week";
-        const fragment = document.createDocumentFragment();
-        const energy = (value) => {
-            const number = optionalNumber(value);
-            return number === null ? "--" : `${number.toFixed(2)} kWh`;
-        };
-        const samples = (active, count) => count > 0 ? `${active} / ${count}` : "--";
-        (weekly ? data.hourly_profile : data.hours).forEach((hour) => {
-            const power = optionalNumber(hour.average_power_w);
-            const values = [
-                weekly ? hour.hour : formatSiteHour(hour.hour),
-                weekly && hour.paired_hours
-                    ? `${energy(hour.solar_kwh)} (${hour.paired_hours} h)` : energy(hour.solar_kwh),
-                energy(hour.exported_kwh),
-                power === null ? "--" : formatDisplayPower(power),
-                samples(hour.compressor_active_samples, hour.compressor_samples),
-                samples(hour.hot_water_active_samples, hour.hot_water_samples),
-            ];
-            const row = document.createElement("tr");
-            values.forEach((value) => {
-                const cell = document.createElement("td");
-                cell.textContent = value;
-                row.appendChild(cell);
-            });
-            fragment.appendChild(row);
-        });
-        rows.replaceChildren(fragment);
-    } catch (error) {
-        console.error("Could not update heat pump history:", error);
-    }
 }
 
 function cometScaleForPower(power) {
@@ -360,11 +319,17 @@ function updateClock() {
 }
 
 async function updateData() {
+    const poll = ++nextDataPoll;
+    let receivedData = false;
     try {
         const response = await fetch("/data", { cache: "no-store" });
         if (!response.ok) throw new Error(`Data request failed (${response.status})`);
         const data = await response.json();
-        updateViessmann(data.viessmann);
+        if (poll < lastHandledDataPoll) return;
+        lastHandledDataPoll = poll;
+        receivedData = true;
+        latestViessmann = data.viessmann;
+        updateViessmann(latestViessmann);
         if (data.error) throw new Error(data.error);
         const simulationBadge = document.getElementById("simulation-badge");
         if (simulationBadge) {
@@ -418,6 +383,13 @@ async function updateData() {
             gridPower > 0 ? "flow-dot--grid-import" : "flow-dot--grid-export", gridPower);
         setFlow("car", carCharging.charging, "to-node", "flow-dot--car", carCharging.power);
     } catch (error) {
+        if (poll < lastHandledDataPoll) return;
+        lastHandledDataPoll = poll;
+        if (!receivedData && latestViessmann?.configured) {
+            updateViessmann({
+                ...latestViessmann, connected: false, message: "Dashboard connection unavailable",
+            });
+        }
         console.error("Could not update dashboard:", error);
     }
 }
@@ -428,9 +400,6 @@ window.addEventListener("DOMContentLoaded", () => {
     updateData();
     window.setInterval(updateClock, 1000);
     window.setInterval(updateData, 2000);
-    window.setInterval(updateViessmannHistory, 60000);
-    document.getElementById("viessmann-history-details").addEventListener("toggle", updateViessmannHistory);
-    document.getElementById("viessmann-history-period").addEventListener("change", updateViessmannHistory);
 
     let resizeTimer;
     window.addEventListener("resize", () => {
