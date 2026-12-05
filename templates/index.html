@@ -15,7 +15,7 @@
     <link rel="icon" href="{{ url_for('app_asset', filename='icons/icon-192.png') }}" sizes="192x192">
     <link rel="apple-touch-icon" href="{{ url_for('app_asset', filename='icons/apple-touch-icon.png') }}">
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=7) }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=8) }}">
     <link rel="stylesheet" href="{{ url_for('app_asset', filename='pwa.css') }}">
 </head>
 
@@ -171,7 +171,6 @@
         <article id="viessmann-card" class="energy-card energy-card--heating" aria-label="Heat pump" hidden>
             <i class="fas fa-fire-flame-simple" aria-hidden="true"></i>
             <div class="viessmann-content">
-                <div id="viessmann-model" class="energy-label">Viessmann heat pump</div>
                 <div id="viessmann-tank" class="viessmann-tank" hidden>
                     <span id="viessmann-water-label">Hot water</span>
                     <strong id="viessmann-water" class="energy-value"></strong>
@@ -195,7 +194,7 @@
     <p class="energy-note">Calculated from realtime samples while the application is running. Seven-day values include today and the previous six calendar days.</p>
 </main>
 
-<script src="{{ url_for('static', filename='js/dashboard.js', v=7) }}"></script>
+<script src="{{ url_for('static', filename='js/dashboard.js', v=8) }}"></script>
 <script src="{{ url_for('app_asset', filename='pwa.js') }}"></script>
 
 </body>

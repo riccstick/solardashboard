@@ -304,6 +304,7 @@ class ApiAndRouteTests(unittest.TestCase):
         self.assertNotIn('id="outside-temperature-value"', content)
         self.assertIn('id="viessmann-water"', content)
         self.assertIn('id="viessmann-activity"', content)
+        self.assertNotIn('id="viessmann-model"', content)
         self.assertIn('id="viessmann-status" class="viessmann-status" role="status"', content)
         self.assertIn('id="viessmann-fetched" class="viessmann-fetched" hidden', content)
         self.assertNotIn('id="viessmann-power"', content)

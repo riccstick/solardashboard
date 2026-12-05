@@ -148,7 +148,6 @@ function updateViessmann(viessmann) {
     card.hidden = !configured;
     if (!configured) return;
 
-    document.getElementById("viessmann-model").textContent = viessmann.model || "Viessmann heat pump";
     const waterTemp = optionalNumber(viessmann.hot_water_temp_c);
     document.getElementById("viessmann-tank").hidden = waterTemp === null;
     if (waterTemp !== null) {
