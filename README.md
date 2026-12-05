@@ -65,7 +65,15 @@ the repeated fall-back hour cannot be separated retroactively.
 
 Wattpilot energy delivered to the car is integrated from live charging power
 into five-minute buckets. The dashboard shows today's total, the last seven
-calendar days, and a live car node only while charging is active.
+calendar days, and live car power only while charging is active.
+
+The overview separates live power (in and out) from device status. The compact
+map moves colored dots into the hub, then out to the destinations. Arrowheads
+show direction even when power readings are stale or reduced motion is enabled.
+The Energy totals table shows recorded solar production, usage, grid import
+and export, direct solar, and self-sufficiency as columns. It has one row each
+for the last 24 hours, 7 calendar days, and 30 calendar days.
+The longer ranges include today in the configured site time zone.
 
 Polestar settings are optional. When configured, the dashboard fetches the
 vehicle battery level and estimated range every ten minutes through the

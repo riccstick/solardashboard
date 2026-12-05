@@ -1,10 +1,13 @@
 import atexit
 import os
+import sqlite3
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call, patch
+from xml.etree import ElementTree
+from zoneinfo import ZoneInfo
 
 from polestar_api.exceptions import MfaRequiredError
 from polestar_api.models.battery import Battery
@@ -67,13 +70,58 @@ class EnergyDatabaseTests(unittest.TestCase):
         self.database.add_interval(values, now)
         self.database.add_interval(values, now + timedelta(seconds=20))
 
-        period_24h, _ = self.database.rolling_summaries(
+        period_24h = self.database.rolling_summaries(
             now=datetime(2026, 7, 25, 12, 5)
-        )
+        )["rolling_24h"]
 
         self.assertEqual(period_24h["energy_used_kwh"], 0.2)
         self.assertEqual(period_24h["solar_generated_kwh"], 0.24)
         self.assertEqual(period_24h["self_sufficiency_pct"], 90.0)
+
+    def test_empty_energy_windows_differ_from_measured_zero(self):
+        now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+        self.assertEqual(self.database.rolling_summaries(now), {
+            "rolling_24h": None, "rolling_7d": None, "rolling_30d": None,
+        })
+        values = dict.fromkeys(("used_wh", "exported_wh", "imported_wh", "solar_generated_wh",
+                                "solar_local_wh", "direct_solar_wh"), 0)
+        self.database.add_interval(values, now)
+        day = now.astimezone(self.database.site_zone).date().isoformat()
+        self.database.save_day({"day": day, **values}, now)
+
+        for summary in self.database.rolling_summaries(now).values():
+            self.assertEqual(summary["solar_generated_kwh"], 0.0)
+            self.assertEqual(summary["energy_used_kwh"], 0.0)
+            self.assertIsNone(summary["self_sufficiency_pct"])
+
+    def test_week_and_month_sum_only_days_in_each_site_calendar_window(self):
+        zone = ZoneInfo("Europe/Vienna")
+        database = dashboard.EnergyDatabase(Path(self.temp_dir.name) / "vienna.db", site_zone=zone)
+        now = datetime(2026, 12, 4, 23, 30, tzinfo=UTC)
+        today = now.astimezone(zone).date()
+        for days_ago, used_wh, imported_wh in (
+            (0, 1000, 100), (6, 3000, 1200), (7, 2000, 600), (29, 6000, 2600),
+            (30, 30_000, 0), (-1, 50_000, 0),
+        ):
+            database.save_day({
+                "day": (today - timedelta(days=days_ago)).isoformat(),
+                "used_wh": used_wh, "imported_wh": imported_wh, "exported_wh": used_wh / 4,
+                "solar_generated_wh": used_wh / 2, "solar_local_wh": used_wh / 4,
+                "direct_solar_wh": used_wh / 5,
+            }, now)
+
+        summaries = database.rolling_summaries(now)
+
+        week = summaries["rolling_7d"]
+        month = summaries["rolling_30d"]
+        self.assertEqual(week["energy_used_kwh"], 4.0)
+        self.assertEqual(week["self_sufficiency_pct"], 67.5)
+        self.assertEqual(month["energy_used_kwh"], 12.0)
+        self.assertEqual(month["solar_generated_kwh"], 6.0)
+        self.assertEqual(month["energy_imported_kwh"], 4.5)
+        self.assertEqual(month["energy_exported_kwh"], 3.0)
+        self.assertEqual(month["direct_solar_kwh"], 2.4)
+        self.assertEqual(month["self_sufficiency_pct"], 62.5)
 
     def test_charging_session_tracks_peak_and_closes(self):
         started = datetime(2026, 7, 25, 10)
@@ -188,6 +236,45 @@ class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshots[3]["soc"], 57)
 
 
+class SolarMonitorTests(unittest.TestCase):
+    def test_history_read_failure_marks_cached_totals_until_recovery(self):
+        empty = dict.fromkeys(dashboard.ENERGY_SUMMARY_KEYS)
+        recorded = {**empty, "rolling_30d": {"solar_generated_kwh": 12.5}}
+        database = Mock()
+        database.rolling_summaries.side_effect = (
+            sqlite3.OperationalError("database is locked"), recorded,
+            sqlite3.OperationalError("database is locked"), empty,
+        )
+        readings = {"soc": None, "grid_available": True, "p_load": -500,
+                    "p_grid": 0, "p_pv": 500, "p_batt": 0}
+        snapshots = []
+
+        def capture_snapshot(_):
+            snapshots.append(monitor.snapshot())
+            if len(snapshots) == 4:
+                raise StopIteration
+
+        with (
+            patch.object(dashboard.threading, "Thread"),
+            patch.object(dashboard, "fetch_data", side_effect=lambda: dict(readings)),
+            patch.object(dashboard, "database", database),
+            patch.object(dashboard.time, "sleep", side_effect=capture_snapshot),
+        ):
+            monitor = dashboard.SolarMonitor(Mock(update=Mock(return_value={})))
+            with self.assertRaises(StopIteration):
+                monitor._run()
+
+        unavailable, fresh, cached, recovered = snapshots
+        self.assertTrue(unavailable["history_stale"])
+        self.assertIsNone(unavailable["rolling_30d"])
+        self.assertNotIn("history_stale", fresh)
+        self.assertTrue(cached["history_stale"])
+        self.assertFalse(cached["stale"])
+        self.assertEqual(cached["rolling_30d"], fresh["rolling_30d"])
+        self.assertNotIn("history_stale", recovered)
+        self.assertIsNone(recovered["rolling_30d"])
+
+
 class ApiAndRouteTests(unittest.TestCase):
     def test_fetch_data_parses_fronius_responses(self):
         storage_response = Mock()
@@ -227,9 +314,31 @@ class ApiAndRouteTests(unittest.TestCase):
         self.assertEqual(result["temp"], 24.6)
         self.assertEqual(result["p_pv"], 4100)
         self.assertEqual(result["p_grid"], -801)
+        self.assertTrue(result["battery_power_available"])
         self.assertEqual(get.call_count, 2)
         get.assert_any_call(dashboard.STORAGE_API, timeout=3)
         get.assert_any_call(dashboard.POWERFLOW_API, timeout=3)
+
+    def test_battery_power_availability_is_independent_of_storage_readings(self):
+        storage = Mock()
+        storage.json.return_value = {
+            "Body": {"Data": {"0": {"Controller": {"StateOfCharge_Relative": 71}}}},
+        }
+        for raw_power, expected_available in ((None, False), (0, True)):
+            with self.subTest(raw_power=raw_power):
+                flow = Mock()
+                flow.json.return_value = {"Body": {"Data": {"Site": {"P_Akku": raw_power}}}}
+                with patch.object(dashboard.requests, "get", side_effect=[flow, storage]):
+                    reading = dashboard.fetch_data()
+                monitor = Mock(snapshot=Mock(return_value=reading))
+                with (
+                    patch.object(dashboard, "simulation_monitor", monitor),
+                    dashboard.app.test_client() as client,
+                ):
+                    result = client.get("/data").get_json()
+                self.assertEqual(result["soc"], 71)
+                self.assertEqual(result["p_batt_w"], 0)
+                self.assertIs(result["battery_power_available"], expected_available)
 
     def test_fetch_data_returns_error_when_request_fails(self):
         with patch.object(
@@ -306,9 +415,92 @@ class ApiAndRouteTests(unittest.TestCase):
         self.assertIn('id="viessmann-activity"', content)
         self.assertNotIn('id="viessmann-model"', content)
         self.assertIn('id="viessmann-status" class="viessmann-status" role="status"', content)
-        self.assertIn('id="viessmann-fetched" class="viessmann-fetched" hidden', content)
+        self.assertNotIn('id="viessmann-fetched"', content)
         self.assertNotIn('id="viessmann-power"', content)
         self.assertNotIn('id="viessmann-history"', content)
+
+    def test_index_groups_live_power_devices_and_totals(self):
+        with dashboard.app.test_client() as client:
+            response = client.get("/")
+        html = response.get_data(as_text=True)
+        self.assertLess(html.index('id="live-power-heading"'), html.index('id="devices-heading"'))
+        self.assertLess(html.index('id="devices-heading"'), html.index('id="energy-totals-heading"'))
+        self.assertNotIn('id="energy-period"', html)
+        self.assertNotIn("<summary>Energy details</summary>", html)
+
+    def test_energy_table_has_period_rows_and_metric_columns(self):
+        with dashboard.app.test_client() as client:
+            html = client.get("/").get_data(as_text=True)
+            payload = client.get("/data").get_json()
+        start = html.index('<table class="energy-table"')
+        end = html.index("</table>", start) + len("</table>")
+        table = ElementTree.fromstring(html[start:end])
+        metrics = (
+            ("Solar produced", "kWh", "solar_generated_kwh", "2", "solar-reading"),
+            ("Total used", "kWh", "energy_used_kwh", "2", None),
+            ("Grid import", "kWh", "energy_imported_kwh", "2", "grid-reading"),
+            ("Grid export", "kWh", "energy_exported_kwh", "2", "grid-reading"),
+            ("Direct solar", "kWh", "direct_solar_kwh", "2", None),
+            ("Self-sufficiency", "%", "self_sufficiency_pct", "1", None),
+        )
+        range_header, *headers = table.findall("./thead/tr/th[@scope='col']")
+        self.assertEqual(range_header.text, "Range")
+        for header, (label, unit, _, _, style) in zip(headers, metrics, strict=True):
+            self.assertEqual(header.text.strip(), label)
+            self.assertEqual(header.find("span").text, unit)
+            self.assertEqual(header.get("class"), style)
+        ranges = (
+            ("rolling_24h", "24 h"), ("rolling_7d", "1 week"), ("rolling_30d", "1 month"),
+        )
+        for row, (period, label) in zip(table.findall("./tbody/tr"), ranges, strict=True):
+            self.assertEqual(row.find("th[@scope='row']").text, label)
+            for cell, (_, _, field, digits, style) in zip(row.findall("td"), metrics, strict=True):
+                self.assertEqual(cell.get("data-energy-period"), period)
+                self.assertEqual(cell.get("data-energy-field"), field)
+                self.assertEqual(cell.get("data-energy-digits"), digits)
+                self.assertEqual(cell.get("class"), style)
+                self.assertIn(field, payload[period])
+
+    def test_compact_flow_map_is_inside_live_power_panel(self):
+        with dashboard.app.test_client() as client:
+            response = client.get("/")
+        html = response.get_data(as_text=True)
+        live_power = html[html.index('id="live-power-heading"'):html.index('id="devices-heading"')]
+        self.assertIn('id="mini-flow" class="mini-flow" viewBox="0 0 240 140"', live_power)
+        self.assertIn('data-live="false" data-car-active="false" aria-hidden="true"', live_power)
+        svg_start = live_power.index('<svg id="mini-flow"')
+        svg_end = live_power.index("</svg>", svg_start) + len("</svg>")
+        svg = ElementTree.fromstring(live_power[svg_start:svg_end])
+        for kind in ("solar", "grid", "battery", "house", "car"):
+            with self.subTest(kind=kind):
+                marker = svg.find(f"./defs/marker[@id='mini-flow-{kind}-arrow']")
+                self.assertEqual(marker.get("class"), f"{kind}-reading")
+                self.assertEqual(marker.get("orient"), "auto-start-reverse")
+                node = svg.find(f"./g[@id='mini-flow-{kind}-node']")
+                self.assertIn(f"{kind}-reading", node.get("class").split())
+                spoke = svg.find(f"./g/path[@id='mini-flow-{kind}']/..")
+                self.assertEqual(spoke.get("class"), f"{kind}-reading")
+                inbound, outbound = spoke.findall("circle")
+                for dot, direction, points, opacity in (
+                    (inbound, "in", "0;1;1", "1;0;1"), (outbound, "out", "1;1;0", "0;1;0"),
+                ):
+                    self.assertIn(f"mini-flow-dot--{direction}", dot.get("class").split())
+                    motion = dot.find("animateMotion")
+                    self.assertEqual(motion.find("mpath").get("href"), f"#mini-flow-{kind}")
+                    self.assertEqual(motion.get("keyPoints"), points)
+                    self.assertEqual(motion.get("keyTimes"), "0;0.5;1")
+                    self.assertEqual(dot.find("animate").get("values"), opacity)
+
+    def test_battery_details_follow_power_in_the_same_reading(self):
+        with dashboard.app.test_client() as client:
+            html = client.get("/").get_data(as_text=True)
+        start = html.index('<div id="power-battery"')
+        end = html.index("</div>", start)
+        row = html[start:end]
+        self.assertLess(row.index('<dd id="p_batt"'), row.index('<dd id="battery-reading"'))
+        details = row[row.index('<dd id="battery-reading"'):]
+        self.assertIn('id="soc"', details)
+        self.assertIn('id="battery-temp"', details)
 
     def test_pwa_static_assets_are_available(self):
         assets = (

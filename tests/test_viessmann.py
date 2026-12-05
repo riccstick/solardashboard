@@ -373,7 +373,7 @@ class ViessmannHistoryTests(unittest.TestCase):
                 sample = connection.execute("SELECT sample_at FROM viessmann_samples").fetchone()
             now = datetime(2026, 11, 22, 12, 30, tzinfo=zone)
             hour = db.viessmann_hourly_history(now, count=1)[0]
-            rolling, _ = db.rolling_summaries(now)
+            rolling = db.rolling_summaries(now)["rolling_24h"]
         self.assertEqual(bucket[0], "2026-11-22T11:00:00+00:00")
         self.assertEqual(sample[0], "2026-11-22T11:00:01+00:00")
         self.assertEqual(hour["solar_kwh"], 0.8)

@@ -43,6 +43,7 @@ POLESTAR_VIN = os.environ.get("POLESTAR_VIN")
 VIESSMANN_CLIENT_ID = os.environ.get("VIESSMANN_CLIENT_ID", "")
 VIESSMANN_REDIRECT_URI = os.environ.get("VIESSMANN_REDIRECT_URI") or DEFAULT_REDIRECT_URI
 SITE_TIMEZONE = site_timezone(os.environ.get("SITE_TIMEZONE"))
+ENERGY_SUMMARY_KEYS = ("rolling_24h", "rolling_7d", "rolling_30d")
 
 
 class EnergyDatabase:
@@ -199,8 +200,9 @@ class EnergyDatabase:
     def rolling_summaries(self, now=None):
         now = as_utc(now or datetime.now(UTC), self.site_zone)
         cutoff_24h = (now - timedelta(hours=24)).isoformat()
-        cutoff_7d = (now.astimezone(self.site_zone).date() - timedelta(days=6)).isoformat()
+        today = now.astimezone(self.site_zone).date()
         columns = """
+            COUNT(*) AS sample_count,
             COALESCE(SUM(used_wh), 0) AS used_wh,
             COALESCE(SUM(exported_wh), 0) AS exported_wh,
             COALESCE(SUM(imported_wh), 0) AS imported_wh,
@@ -210,12 +212,18 @@ class EnergyDatabase:
         """
         with self.connect() as connection:
             last_24h = connection.execute(
-                f"SELECT {columns} FROM energy_intervals WHERE bucket_start >= ?", (cutoff_24h,)
+                f"SELECT {columns} FROM energy_intervals WHERE bucket_start BETWEEN ? AND ?",
+                (cutoff_24h, now.isoformat()),
             ).fetchone()
-            last_7d = connection.execute(
-                f"SELECT {columns} FROM daily_energy WHERE day >= ?", (cutoff_7d,)
-            ).fetchone()
-        return self._summary(dict(last_24h)), self._summary(dict(last_7d))
+            summaries = {"rolling_24h": self._summary(dict(last_24h)) if last_24h["sample_count"] else None}
+            for key, days in (("rolling_7d", 7), ("rolling_30d", 30)):
+                first_day = today - timedelta(days=days - 1)
+                row = connection.execute(
+                    f"SELECT {columns} FROM daily_energy WHERE day BETWEEN ? AND ?",
+                    (first_day.isoformat(), today.isoformat()),
+                ).fetchone()
+                summaries[key] = self._summary(dict(row)) if row["sample_count"] else None
+        return summaries
 
     def record_charging(self, snapshot, now):
         with self.connect() as connection:
@@ -715,7 +723,8 @@ def fetch_data():
         site = flow["Body"]["Data"]["Site"]
 
         pv = numeric(site.get("P_PV"), 0)
-        battery = numeric(site.get("P_Akku"), 0)
+        raw_battery = numeric(site.get("P_Akku"))
+        battery = raw_battery if raw_battery is not None else 0
         raw_grid = numeric(site.get("P_Grid"))
         grid_available = raw_grid is not None
         grid = raw_grid if grid_available else 0
@@ -746,6 +755,7 @@ def fetch_data():
             "p_load": round(load),
             "p_grid": round(grid),
             "p_batt": round(battery),
+            "battery_power_available": raw_battery is not None,
             "self_use": round(self_use, 1) if self_use is not None else None,
             "grid_available": grid_available,
             "load_derived": load_derived,
@@ -795,11 +805,11 @@ class SolarMonitor:
                     snapshot["currency_symbol"] = CURRENCY_SYMBOL
 
                 try:
-                    snapshot["rolling_24h"], snapshot["rolling_7d"] = database.rolling_summaries()
+                    snapshot.update(database.rolling_summaries())
                 except sqlite3.Error as error:
                     snapshot["warning"] = f"History unavailable: {error}"
-                    snapshot["rolling_24h"] = previous.get("rolling_24h")
-                    snapshot["rolling_7d"] = previous.get("rolling_7d")
+                    snapshot["history_stale"] = True
+                    snapshot.update({key: previous.get(key) for key in ENERGY_SUMMARY_KEYS})
                 snapshot["stale"] = False
                 snapshot["last_success_at"] = datetime.now().isoformat()
 
@@ -888,6 +898,7 @@ class SimulationMonitor:
             "p_load": -load,
             "p_grid": grid,
             "p_batt": battery,
+            "battery_power_available": True,
             "self_use": 78.0,
             "grid_available": phase < 68,
             "load_derived": phase >= 68,
@@ -895,6 +906,7 @@ class SimulationMonitor:
             "currency_symbol": CURRENCY_SYMBOL,
             "rolling_24h": self._period(18.4, 9.2, 4.1, 26.8, 12.7),
             "rolling_7d": self._period(126.7, 58.3, 31.2, 181.5, 86.0),
+            "rolling_30d": self._period(524.1, 211.6, 166.2, 735.0, 354.8),
             "wattpilot": {
                 "configured": True,
                 "connected": True,
