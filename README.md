@@ -67,9 +67,10 @@ Wattpilot energy delivered to the car is integrated from live charging power
 into five-minute buckets. The dashboard shows today's total, the last seven
 calendar days, and live car power only while charging is active.
 
-The overview separates live power (in and out) from device status. The compact
-map moves colored dots into the hub, then out to the destinations. Arrowheads
-show direction even when power readings are stale or reduced motion is enabled.
+The overview separates the live power diagram from device status. Compact tiles
+show each reading, with static lines connecting them to the hub. Moving dots
+show the direction of active flows and grow with power. The dots are hidden when readings are
+stale or reduced motion is enabled.
 The Energy totals table shows recorded solar production, usage, grid import
 and export, direct solar, and self-sufficiency as columns. It has one row each
 for the last 24 hours, 7 calendar days, and 30 calendar days.
@@ -114,6 +115,12 @@ pump card shows the hot-water temperature and the last reported activity.
 “Likely heating the house” means the compressor was running and the hot-water
 cycle was off. The API does not directly confirm space heating, and cloud
 readings may be delayed.
+
+Live power adds a Heat pump tile when Viessmann reports activity. It shows a separate
+flow only with a recent electrical power reading that fits within the remaining
+inverter load after car charging. This assumes the heat pump is on the inverter's
+site meter; the split is approximate because Viessmann updates less often. A dash
+means no usable power reading. Compressor activity alone is not used to estimate watts.
 
 History collection continues. The `/history/viessmann` endpoint still returns
 hourly solar, export, and heat pump data for analysis. Activity counts are

@@ -1,10 +1,7 @@
 const MIN_ACTIVE_POWER_W = 15;
-
-const MINI_FLOW_HUB = [120, 69];
-const MINI_FLOW_LAYOUTS = {
-    idle: { solar: [59, 28], house: [181, 28], grid: [59, 103], battery: [181, 103], car: [120, 24] },
-    charging: { solar: [37, 58], house: [203, 58], grid: [69, 109], battery: [171, 109], car: [120, 24] },
-};
+const MAX_HEAT_PUMP_POWER_AGE_MS = 6 * 60 * 1000;
+const FLOW_KINDS = ["solar", "grid", "battery", "house", "car", "heat-pump"];
+let hasFlowLayout = false;
 
 const energyCells = document.querySelectorAll(".energy-table [data-energy-field]");
 
@@ -130,8 +127,7 @@ function updateViessmann(viessmann) {
 
     const waterTemp = optionalNumber(viessmann.hot_water_temp_c);
     document.getElementById("viessmann-water").hidden = waterTemp === null;
-    setText("viessmann-water-label", !connected && waterTemp !== null
-        ? "Hot water · last reading" : "Hot water");
+    document.getElementById("viessmann-water-stale").hidden = connected || waterTemp === null;
     if (waterTemp !== null) setText("viessmann-water", `${waterTemp.toFixed(1)} °C`);
 
     const [state, label] = heatPumpActivity(viessmann);
@@ -147,7 +143,7 @@ function updateViessmann(viessmann) {
 }
 
 function updateDeviceNotice(message) {
-    const anyDevice = ["viessmann-card", "polestar-card", "wattpilot-energy-card"]
+    const anyDevice = ["viessmann-card", "battery-device-card", "polestar-card", "wattpilot-energy-card"]
         .some((id) => !document.getElementById(id).hidden);
     document.getElementById("devices-empty").hidden = anyDevice;
     if (!anyDevice) setText("devices-empty", message);
@@ -164,74 +160,133 @@ function markCarReadingsStale() {
     }
 }
 
-function showDirectionalReading(kind, side, label, power) {
-    const row = document.getElementById(`power-${kind}`);
-    row.hidden = !side;
-    if (!side) return;
-    const lane = document.getElementById(`power-${side}`);
-    if (row.parentElement !== lane) {
-        const battery = document.getElementById("power-battery");
-        if (kind === "grid" && battery.parentElement === lane) lane.insertBefore(row, battery);
-        else lane.append(row);
-    }
-    setText(`${kind}-direction`, label);
-    setText(kind === "grid" ? "p_grid" : "p_batt", power === null ? "— W" : formatDisplayPower(power));
+function setFlowLive(live) {
+    document.getElementById("power-diagram").dataset.live = String(live);
 }
 
-function setMiniFlowLive(live) {
-    const map = document.getElementById("mini-flow");
-    if (map.dataset.live === String(live)) return;
-    map.dataset.live = String(live);
-    if (live) map.unpauseAnimations?.();
-    else map.pauseAnimations?.();
+function setBatteryReadingsStale(stale) {
+    document.getElementById("battery-device-stale").hidden =
+        !stale || document.getElementById("battery-device-card").hidden;
 }
 
-function layoutMiniFlow(carActive) {
-    const [hubX, hubY] = MINI_FLOW_HUB;
-    const layout = MINI_FLOW_LAYOUTS[carActive ? "charging" : "idle"];
-    for (const [kind, [x, y]] of Object.entries(layout)) {
-        document.getElementById(`mini-flow-${kind}-node`).setAttribute("transform", `translate(${x} ${y})`);
-
-        // Keep arrowheads clear of the circles at both ends of each spoke.
-        const dx = hubX - x;
-        const dy = hubY - y;
-        const trim = 13 / Math.hypot(dx, dy);
-        const start = `${(x + dx * trim).toFixed(1)} ${(y + dy * trim).toFixed(1)}`;
-        const end = `${(hubX - dx * trim).toFixed(1)} ${(hubY - dy * trim).toFixed(1)}`;
-        document.getElementById(`mini-flow-${kind}`).setAttribute("d", `M${start} L${end}`);
-    }
+function nodeBoxInSvg(element, svgRect, scale) {
+    const rect = element.getBoundingClientRect();
+    return {
+        x: (rect.left + rect.width / 2 - svgRect.left) * scale,
+        y: (rect.top + rect.height / 2 - svgRect.top) * scale,
+        halfWidth: rect.width * scale / 2,
+        halfHeight: rect.height * scale / 2,
+    };
 }
 
-function updateMiniFlow({ solar, grid, battery, house, car }) {
-    const map = document.getElementById("mini-flow");
-    const carActive = car >= MIN_ACTIVE_POWER_W;
-    if (map.dataset.carActive !== String(carActive)) {
-        layoutMiniFlow(carActive);
-        map.dataset.carActive = String(carActive);
-    }
+function pathsBetweenBoxes(from, to) {
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const distance = Math.hypot(dx, dy);
+    if (!distance) return null;
+    const ux = dx / distance;
+    const uy = dy / distance;
+    // Keep each line clear of both tiles.
+    const trim = (box) => Math.min(box.halfWidth / Math.abs(ux), box.halfHeight / Math.abs(uy)) + 8;
+    const startTrim = trim(from);
+    const endTrim = trim(to);
+    if (distance <= startTrim + endTrim) return null;
+    const start = `${(from.x + ux * startTrim).toFixed(1)} ${(from.y + uy * startTrim).toFixed(1)}`;
+    const end = `${(to.x - ux * endTrim).toFixed(1)} ${(to.y - uy * endTrim).toFixed(1)}`;
+    return { forward: `M ${start} L ${end}`, reverse: `M ${end} L ${start}` };
+}
 
-    const inwardPower = { solar, grid, battery, house: -house, car: -car };
-    for (const [kind, power] of Object.entries(inwardPower)) {
-        const path = document.getElementById(`mini-flow-${kind}`);
+function layoutFlowDiagram() {
+    const board = document.getElementById("power-diagram");
+    const svg = document.getElementById("diagram-flow");
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    // Match the board's aspect ratio so paths use the same scale on both axes.
+    const width = svg.viewBox.baseVal.width;
+    const scale = width / rect.width;
+    const viewBox = `0 0 ${width} ${rect.height * scale}`;
+    if (svg.getAttribute("viewBox") !== viewBox) svg.setAttribute("viewBox", viewBox);
+    const hub = nodeBoxInSvg(document.getElementById("flow-hub"), rect, scale);
+    for (const kind of FLOW_KINDS) {
+        const track = document.getElementById(`track-${kind}`);
+        const node = document.getElementById(`power-${kind}`);
+        // The visible tracks run from each device toward the hub.
+        const hidden = (kind === "car" && board.dataset.carActive !== "true")
+            || (kind === "heat-pump" && board.dataset.heatPumpVisible !== "true");
+        const paths = hidden ? null
+            : pathsBetweenBoxes(nodeBoxInSvg(node, rect, scale), hub);
+        const forward = paths?.forward ?? "";
+        const reverse = paths?.reverse ?? "";
+        const reverseTrack = document.getElementById(`track-${kind}-reverse`);
+        if (track.getAttribute("d") !== forward) track.setAttribute("d", forward);
+        if (reverseTrack.getAttribute("d") !== reverse) reverseTrack.setAttribute("d", reverse);
+    }
+    hasFlowLayout = true;
+}
+
+function updateFlowDiagram(inwardPower, heatPumpActive) {
+    const board = document.getElementById("power-diagram");
+    const carActive = String(Math.abs(inwardPower.car) >= MIN_ACTIVE_POWER_W);
+    const heatPumpVisible = String(heatPumpActive);
+    const needsLayout = !hasFlowLayout || board.dataset.carActive !== carActive
+        || board.dataset.heatPumpVisible !== heatPumpVisible;
+    board.dataset.carActive = carActive;
+    board.dataset.heatPumpVisible = heatPumpVisible;
+    if (needsLayout) layoutFlowDiagram();
+    for (const kind of FLOW_KINDS) {
+        const track = document.getElementById(`track-${kind}`);
+        const power = inwardPower[kind];
         const direction = Math.abs(power) < MIN_ACTIVE_POWER_W ? "off" : power > 0 ? "in" : "out";
-        if (path.dataset.direction === direction) continue;
-        // The SVG paths are all drawn from each device toward the hub.
-        path.dataset.direction = direction;
-        const arrow = `url(#mini-flow-${kind}-arrow)`;
-        path.setAttribute("marker-end", direction === "in" ? arrow : "none");
-        path.setAttribute("marker-start", direction === "out" ? arrow : "none");
+        if (track.dataset.direction !== direction) track.dataset.direction = direction;
+        if (direction === "off") continue;
+        // Square-root scaling makes stronger flows visible without overwhelming the diagram.
+        const scale = Math.max(1.2, Math.min(2.5, Math.sqrt(Math.abs(power) / 2000)));
+        const shape = document.getElementById(`flow-dot-shape-${kind}`);
+        const transform = `scale(${scale})`;
+        if (shape.getAttribute("transform") !== transform) shape.setAttribute("transform", transform);
     }
+}
+
+function getHeatPumpFlow(data, remainingLoad) {
+    const reading = data.viessmann;
+    const power = reading?.power_w;
+    const age = Date.now() - Date.parse(reading?.updated_at);
+    if (!reading?.configured || !reading.connected || !(age >= -30_000 && age <= MAX_HEAT_PUMP_POWER_AGE_MS)) {
+        return { active: false, power: null };
+    }
+    const measured = Number.isFinite(power) && power >= 0;
+    const running = reading.compressor_active === true || reading.hot_water_charging === true;
+    // Use watts as an activity signal only when compressor status is unknown.
+    const runningOnPower = typeof reading.compressor_active !== "boolean" && measured && power >= MIN_ACTIVE_POWER_W;
+    if (!running && !runningOnPower) {
+        return { active: false, power: null };
+    }
+    if (!measured) {
+        return { active: true, power: null, note: "No recent electrical power reading from Viessmann" };
+    }
+    // The cloud reading and site meter update at different rates. Do not split
+    // the load when the reading cannot fit inside the current site total.
+    if (data.stale || data.load_derived || power > remainingLoad) {
+        return { active: true, power: null, note: "Heat pump reading cannot be split from the current site load" };
+    }
+    return { active: true, power, note: "Last Viessmann cloud sample; load split is approximate" };
 }
 
 function updatePowerReadings(data, carPower) {
     const houseAndCarPower = Math.abs(powerFromData(data, "p_load"));
     // The inverter's total load already includes the Wattpilot. Display the
     // remainder in House so charging power is represented only once.
-    const housePower = Math.max(0, houseAndCarPower - (carPower ?? 0));
+    const remainingLoad = Math.max(0, houseAndCarPower - (carPower ?? 0));
+    const heatPump = getHeatPumpFlow(data, remainingLoad);
+    const heatPumpTile = document.getElementById("power-heat-pump");
+    heatPumpTile.hidden = !heatPump.active;
+    heatPumpTile.dataset.available = String(heatPump.power !== null);
+    heatPumpTile.title = heatPump.note ?? "";
+    setText("p_heat_pump", heatPump.power === null ? "— W" : formatDisplayPower(heatPump.power));
+    const housePower = remainingLoad - (heatPump.power ?? 0);
     const solarPower = Math.abs(powerFromData(data, "p_pv"));
     setText("p_pv", formatDisplayPower(solarPower));
     setText("house-power-label", carPower === null ? "Total load" : "House");
-    setText("mini-flow-house-label", carPower === null ? "Load" : "House");
     setText("p_load", formatDisplayPower(housePower));
     document.getElementById("power-car").hidden = (carPower ?? 0) < MIN_ACTIVE_POWER_W;
     setText("p_car", carPower === null ? "— W" : formatDisplayPower(carPower));
@@ -239,11 +294,11 @@ function updatePowerReadings(data, carPower) {
     // Fronius: positive P_Grid is import; negative is export.
     const gridPower = powerFromData(data, "p_grid");
     const gridAvailable = data.grid_available !== false;
-    const gridActive = gridAvailable && Math.abs(gridPower) >= MIN_ACTIVE_POWER_W;
-    showDirectionalReading("grid", gridActive ? (gridPower > 0 ? "inputs" : "outputs") : null,
-        gridPower > 0 ? "Grid import" : "Grid export", gridPower);
-    document.getElementById("grid-state").hidden = gridActive;
-    if (!gridActive) setText("grid-state", gridAvailable ? "Grid idle" : "Grid meter offline");
+    document.getElementById("power-grid").dataset.available = String(gridAvailable);
+    setText("p_grid", gridAvailable ? formatDisplayPower(gridPower) : "— W");
+    setText("grid-direction", !gridAvailable ? "Grid meter offline"
+        : Math.abs(gridPower) < MIN_ACTIVE_POWER_W ? "Grid idle"
+        : gridPower > 0 ? "Grid import" : "Grid export");
 
     // This inverter reports positive P_Akku while discharging and negative
     // P_Akku while charging.
@@ -252,23 +307,27 @@ function updatePowerReadings(data, carPower) {
     const soc = optionalNumber(data.soc);
     const temp = optionalNumber(data.temp);
     const hasBatteryDetails = soc !== null || temp !== null;
-    const batterySide = batteryActive && batteryPower > 0 ? "inputs"
-        : batteryActive || hasBatteryDetails ? "outputs" : null;
-    const batteryLabel = batteryPower === null ? "Battery power unavailable"
-        : !batteryActive ? "Battery idle"
-        : batteryPower > 0 ? "Battery discharging" : "Battery charging";
-    showDirectionalReading("battery", batterySide, batteryLabel, batteryPower);
-    updateMiniFlow({
-        solar: solarPower, grid: gridAvailable ? gridPower : 0, battery: batteryPower ?? 0,
-        house: housePower, car: carPower ?? 0,
-    });
+    const hasBatteryPower = batteryPower !== null
+        && (batteryActive || hasBatteryDetails || data.battery_power_available === true);
+    document.getElementById("power-battery").dataset.available = String(hasBatteryPower || hasBatteryDetails);
+    setText("p_batt", hasBatteryPower ? formatDisplayPower(batteryPower) : "— W");
+    setText("battery-direction", !hasBatteryPower ? (hasBatteryDetails ? "Battery power unavailable" : "Battery")
+        : !batteryActive ? "Battery idle" : batteryPower > 0 ? "Battery discharging" : "Battery charging");
 
-    document.getElementById("battery-reading").hidden = !hasBatteryDetails;
-    document.getElementById("soc").hidden = soc === null;
-    if (soc !== null) setText("soc", `${Math.max(0, Math.min(100, soc)).toFixed(1).replace(/\.0$/, "")}%`);
-    document.getElementById("battery-temp").hidden = temp === null;
-    if (temp !== null) setText("battery-temp", `${soc === null ? "" : " · "}${temp.toFixed(1)} °C`);
-    document.getElementById("battery-stale").hidden = !data.storage_stale;
+    document.getElementById("battery-device-card").hidden = !hasBatteryDetails;
+    document.getElementById("battery-device-soc").hidden = soc === null;
+    if (soc !== null) {
+        const charge = Math.max(0, Math.min(100, soc));
+        setText("battery-device-soc", `${charge.toFixed(1).replace(/\.0$/, "")}%`);
+    }
+    document.getElementById("battery-device-temp").hidden = temp === null;
+    if (temp !== null) setText("battery-device-temp-value", `${temp.toFixed(1)} °C`);
+
+    updateFlowDiagram({
+        solar: solarPower, grid: gridAvailable ? gridPower : 0, battery: batteryPower ?? 0,
+        house: -housePower, car: -(carPower ?? 0),
+        "heat-pump": -(heatPump.power ?? 0),
+    }, heatPump.active);
 }
 
 function updateClock() {
@@ -292,7 +351,8 @@ async function updateData() {
         latestViessmann = data.viessmann;
         updateViessmann(latestViessmann);
         if (data.error) {
-            setMiniFlowLive(false);
+            setFlowLive(false);
+            setBatteryReadingsStale(true);
             setEnergyStatus(true);
             setText("power-status", hasPowerReadings
                 ? "Inverter unavailable · showing last readings" : "Inverter unavailable");
@@ -309,7 +369,8 @@ async function updateData() {
             updatePowerReadings(data, data.stale ? null : carPower);
             hasPowerReadings = true;
         }
-        setMiniFlowLive(!data.stale);
+        setFlowLive(!data.stale);
+        setBatteryReadingsStale(data.stale || data.storage_stale);
         setText("power-status", data.stale ? "Showing last readings" : "");
         updateDeviceNotice("No devices configured");
         renderEnergyTotals(data);
@@ -317,7 +378,8 @@ async function updateData() {
         if (poll < lastHandledDataPoll) return;
         lastHandledDataPoll = poll;
         if (!receivedData) {
-            setMiniFlowLive(false);
+            setFlowLive(false);
+            setBatteryReadingsStale(true);
             setEnergyStatus(true);
             setText("power-status", hasPowerReadings
                 ? "Dashboard connection unavailable · showing last readings"
@@ -335,6 +397,10 @@ async function updateData() {
 }
 
 window.addEventListener("DOMContentLoaded", () => {
+    const observer = new ResizeObserver(layoutFlowDiagram);
+    for (const id of ["power-diagram", "flow-hub", ...FLOW_KINDS.map((kind) => `power-${kind}`)]) {
+        observer.observe(document.getElementById(id), { box: "border-box" });
+    }
     updateClock();
     updateData();
     window.setInterval(updateClock, 1000);

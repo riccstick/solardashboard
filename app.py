@@ -885,6 +885,7 @@ class SimulationMonitor:
             scenario = "Backup mode · grid meter offline"
             pv, load, grid, battery, car = 0, 820, 0, 820, 0
 
+        heat_pump_power = 800 if phase < 16 else 1800 if phase < 32 else 900 if phase < 56 else 0
         charging = car > 0
         charge_progress = max(0, min(1, (phase - 32) / 24)) if charging else 0
         car_soc = 61 + 7 * charge_progress
@@ -933,15 +934,15 @@ class SimulationMonitor:
                 "authorization_required": False,
                 "message": "Simulated",
                 "model": "Simulated heat pump",
-                "updated_at": datetime.now().isoformat(),
+                "updated_at": datetime.now(UTC).isoformat(),
                 "outside_temp_c": 8.4,
                 "hot_water_temp_c": 47.2,
                 "supply_temp_c": 33.1,
                 "room_temp_c": 21.0,
                 "heating_mode": "dhwAndHeating",
-                "compressor_active": phase < 32,
+                "compressor_active": heat_pump_power > 0,
                 "hot_water_charging": phase < 16,
-                "power_w": 1800 if phase < 32 else 0,
+                "power_w": heat_pump_power,
                 "energy_today_kwh": 4.6,
                 "heating_today_kwh": 3.1,
                 "hot_water_today_kwh": 1.5,

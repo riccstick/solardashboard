@@ -9,7 +9,8 @@
     --solar: #edc46f;
     --cool: #8bcbe6;
     --heat: #e7a874;
-    --panel-padding: clamp(14px, 2.4vw, 24px);
+    --panel-padding: clamp(10px, 1.5vw, 16px);
+    --panel-gap: clamp(8px, 1vw, 12px);
 }
 
 body {
@@ -22,7 +23,7 @@ body {
 }
 
 .dashboard-layout {
-    width: min(1120px, calc(100% - 32px));
+    width: min(1360px, calc(100% - 32px));
     margin: 0 auto;
     padding: 18px 0 28px;
 }
@@ -39,7 +40,7 @@ body {
 .panel-header {
     justify-content: space-between;
     flex-wrap: wrap;
-    margin-bottom: 18px;
+    margin-bottom: var(--panel-gap);
     padding-bottom: 14px;
     border-bottom: 1px solid var(--line);
 }
@@ -102,7 +103,7 @@ body {
 .dashboard-content {
     display: grid;
     grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-    gap: 16px;
+    gap: var(--panel-gap);
     align-items: stretch;
 }
 
@@ -119,7 +120,7 @@ body {
     justify-content: space-between;
     flex-wrap: wrap;
     row-gap: 4px;
-    margin-bottom: 14px;
+    margin-bottom: 10px;
 }
 
 .section-header h2 {
@@ -128,166 +129,191 @@ body {
     font-weight: 600;
 }
 
-.supporting-text,
-.viessmann-status {
+.supporting-text {
     margin: 0;
     color: var(--muted);
     font-size: 0.83rem;
     overflow-wrap: anywhere;
 }
 
-.power-flow {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) min(38%, 220px) minmax(0, 1fr);
-    grid-template-areas: "inputs map outputs";
-    gap: clamp(8px, 2vw, 18px);
-    align-items: start;
-}
-
-.power-channel { min-width: 0; }
-.power-input-channel { grid-area: inputs; }
-.power-output-channel { grid-area: outputs; }
-
-.power-channel h3 {
-    margin: 0 0 7px;
-    color: var(--muted);
-    font-size: 0.78rem;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-}
-
-.mini-flow {
-    display: block;
-    grid-area: map;
-    align-self: center;
-    justify-self: center;
-    width: 100%;
-    max-width: 240px;
-    height: auto;
-}
-.mini-flow[data-live="false"] { opacity: 0.72; }
-
 .solar-reading { --flow-color: var(--solar); }
 .grid-reading { --flow-color: #b8bdc2; }
 .battery-reading { --flow-color: #91d97a; }
 .car-reading { --flow-color: #cbb0ff; }
 .house-reading { --flow-color: var(--cool); }
+.heat-pump-reading { --flow-color: var(--heat); }
 
-.mini-flow-path {
+.diagram-board {
+    position: relative;
+    container-type: inline-size;
+    width: 100%;
+    max-width: 760px;
+    min-height: 270px;
+    max-height: 330px;
+    aspect-ratio: 5 / 3;
+    margin: 0 auto;
+}
+
+.diagram-flow {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+    pointer-events: none;
+}
+
+.flow-track {
     fill: none;
     stroke: var(--line);
     stroke-width: 1.5;
     stroke-linecap: round;
+    stroke-dasharray: 3 8;
 }
-.mini-flow-path[data-direction="in"],
-.mini-flow-path[data-direction="out"] {
+
+.flow-track[data-direction="in"],
+.flow-track[data-direction="out"] {
     stroke: var(--flow-color);
-    stroke-opacity: 0.55;
+    stroke-opacity: 0.52;
 }
-.mini-flow-arrow,
-.mini-flow-dot { fill: var(--flow-color); }
-.mini-flow-dot {
-    visibility: hidden;
-    filter: drop-shadow(0 0 2px var(--flow-color));
-}
-.mini-flow-hub { fill: var(--line); stroke: var(--muted); }
-.mini-flow-hub-icon { fill: var(--text); }
-.mini-flow-node circle { fill: var(--panel); stroke: var(--flow-color); stroke-opacity: 0.65; }
-.mini-flow-node > path {
-    fill: none;
-    stroke: var(--flow-color);
-    stroke-linejoin: round;
-    stroke-linecap: round;
-}
-.mini-flow-node text {
-    fill: var(--muted);
-    font-size: 12px;
-    text-anchor: middle;
-}
-.mini-flow[data-car-active="false"] #mini-flow-car-link,
-.mini-flow[data-car-active="false"] #mini-flow-car-node { display: none; }
+
+.diagram-board[data-live="false"] .diagram-flow { opacity: 0.72; }
+.flow-dot { fill: var(--flow-color); visibility: hidden; }
 
 @media (prefers-reduced-motion: no-preference) {
-    .mini-flow[data-live="true"] .mini-flow-path[data-direction="in"] ~ .mini-flow-dot--in,
-    .mini-flow[data-live="true"] .mini-flow-path[data-direction="out"] ~ .mini-flow-dot--out {
+    .diagram-board[data-live="true"] .flow-track[data-direction="in"][d]:not([d=""]) ~ .flow-dot--in,
+    .diagram-board[data-live="true"] .flow-track[data-direction="out"][d]:not([d=""]) ~ .flow-dot--out {
         visibility: visible;
     }
 }
 
-.power-readings {
-    margin: 0;
+.node {
+    position: absolute;
+    box-sizing: border-box;
+    width: clamp(98px, 23cqw, 150px);
+    padding: 8px clamp(8px, 1.5cqw, 12px);
+    border: 1px solid color-mix(in srgb, var(--flow-color) 38%, var(--line));
+    border-radius: 12px;
+    background: var(--panel-end);
+    transform: translate(-50%, -50%);
+    overflow: hidden;
 }
 
-.power-reading {
-    min-width: 0;
-    padding: 10px 0;
-    border-top: 1px solid var(--line);
+.node--solar { top: 24%; left: 22%; }
+.node--house { top: 24%; left: 78%; }
+.node--grid { top: 64%; left: 22%; }
+.node--battery { top: 64%; left: 78%; }
+
+/* Leave room below the last row for the car without moving the other tiles. */
+.node--car { top: 86%; left: 50%; }
+.node--heat-pump { top: 13%; left: 50%; }
+
+@container (max-width: 380px) {
+    .diagram-board[data-heat-pump-visible="true"] .node--solar,
+    .diagram-board[data-heat-pump-visible="true"] .node--house { top: 35%; }
 }
 
-.power-reading dt {
+.node-readout {
+    position: relative;
+    display: grid;
+    gap: 4px;
+}
+
+.node-caption {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
     color: var(--muted);
-    font-size: 0.85rem;
-    overflow-wrap: anywhere;
+    font-size: 0.75rem;
+    line-height: 1.15;
 }
+.node-caption i {
+    flex: none;
+    color: var(--flow-color);
+}
+.node-caption span { overflow-wrap: anywhere; }
+.node[data-available="false"] .node-caption { color: var(--heat); }
 
-.power-reading dt i,
-.device-reading h3 i { margin-right: 7px; }
-
-.reading-value {
-    margin: 3px 0 0;
-    color: var(--text);
-    font-size: clamp(1.04rem, 2vw, 1.48rem);
+.value {
+    color: var(--flow-color);
+    font-size: clamp(1rem, 3cqw, 1.35rem);
     font-variant-numeric: tabular-nums;
-    font-weight: 600;
+    font-weight: 500;
     white-space: nowrap;
+    line-height: 1;
 }
 
-.power-reading .reading-value { color: var(--flow-color, var(--text)); }
-.power-reading dt i { color: var(--flow-color, var(--muted)); }
+.hub {
+    position: absolute;
+    top: 44%;
+    left: 50%;
+    width: clamp(28px, 6cqw, 44px);
+    transform: translate(-50%, -50%);
+}
+.hub-outer {
+    box-sizing: border-box;
+    aspect-ratio: 1;
+    border-radius: 10px;
+    display: grid;
+    place-items: center;
+    background: var(--panel-end);
+    border: 1px solid var(--line);
+    color: var(--cool);
+    font-size: clamp(0.8rem, 2.2cqw, 1.15rem);
+}
 
-.power-notes { margin-top: 10px; }
-.battery-details { margin-top: 3px; }
-.battery-details strong { color: var(--text); font-weight: 600; }
+.devices-panel,
+.device-list {
+    display: flex;
+    flex-direction: column;
+}
+.device-list { flex: 1; }
 
 .device {
-    padding: 10px 0;
+    display: flex;
+    flex: 1 0 auto;
+    flex-direction: column;
+    justify-content: center;
+    min-width: 0;
+    padding-block: 7px;
     border-top: 1px solid var(--line);
 }
-.device:last-of-type { padding-bottom: 0; }
 
-.device-reading {
+.device-heading {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    gap: 6px 12px;
+    gap: 8px;
 }
-.device-reading h3 {
+.device-primary {
+    margin-inline-start: auto;
+    font-size: 1.05rem;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    text-align: end;
+    white-space: nowrap;
+}
+.device h3 {
     margin: 0;
     font-size: 0.96rem;
     font-weight: 600;
 }
-.device-reading .reading-value {
-    margin: 0;
-    font-size: 1.1rem;
-}
-.device-reading h3 i { color: var(--cool); }
-#viessmann-card h3 i { color: var(--heat); }
-.device .supporting-text:not([hidden]) { margin-top: 4px; }
-
-.viessmann-activity {
-    margin-top: 4px;
+.device h3 i { margin-right: 7px; color: var(--cool); }
+.device-summary { margin-top: 3px; }
+.device-summary > :not([hidden], :empty) ~ :not([hidden], :empty)::before {
+    content: "· ";
     color: var(--muted);
-    font-size: 0.86rem;
-    font-weight: 600;
 }
+#viessmann-card h3 i { color: var(--heat); }
+#battery-device-card h3 i,
+#battery-device-soc { color: var(--flow-color); }
+
 .viessmann-activity[data-state="water"] { color: var(--cool); }
 .viessmann-activity[data-state="heating"],
 .viessmann-activity[data-state="running"] { color: var(--heat); }
-.viessmann-status:not(:empty) { margin-top: 4px; }
-.viessmann-connect { display: inline-block; margin-top: 6px; color: var(--heat); font-size: 0.9rem; }
+.viessmann-connect { color: var(--heat); }
 
-.energy-totals { margin-top: 16px; }
+.energy-totals { margin-top: var(--panel-gap); }
 .energy-totals .section-header { margin-bottom: 6px; }
 .energy-totals > .supporting-text { margin-top: 10px; }
 .energy-table-wrap { overflow-x: auto; }
@@ -332,16 +358,8 @@ body {
 
 .dashboard-layout [hidden] { display: none; }
 
-@media (max-width: 900px) {
-    .power-flow {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        grid-template-areas: "map map" "inputs outputs";
-    }
-}
-
 @media (max-width: 650px) {
-    .dashboard-content { grid-template-columns: minmax(0, 1fr); gap: 12px; }
-    .energy-totals { margin-top: 12px; }
+    .dashboard-content { grid-template-columns: minmax(0, 1fr); }
     .energy-table tr > :first-child {
         position: sticky;
         left: 0;
@@ -351,5 +369,4 @@ body {
 
 @media (max-width: 400px) {
     .dashboard-layout { width: calc(100% - 16px); padding-top: 12px; }
-    .power-reading dt i { display: none; }
 }

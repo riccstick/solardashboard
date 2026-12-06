@@ -461,46 +461,97 @@ class ApiAndRouteTests(unittest.TestCase):
                 self.assertEqual(cell.get("class"), style)
                 self.assertIn(field, payload[period])
 
-    def test_compact_flow_map_is_inside_live_power_panel(self):
+    def test_tile_diagram_is_inside_live_power(self):
         with dashboard.app.test_client() as client:
             response = client.get("/")
         html = response.get_data(as_text=True)
         live_power = html[html.index('id="live-power-heading"'):html.index('id="devices-heading"')]
-        self.assertIn('id="mini-flow" class="mini-flow" viewBox="0 0 240 140"', live_power)
-        self.assertIn('data-live="false" data-car-active="false" aria-hidden="true"', live_power)
-        svg_start = live_power.index('<svg id="mini-flow"')
+        self.assertNotIn('id="mini-flow"', live_power)
+        self.assertNotIn('id="power-inputs"', live_power)
+        self.assertNotIn('id="power-outputs"', live_power)
+        self.assertIn('id="power-diagram" class="diagram-board"', live_power)
+        self.assertIn('data-live="false" data-car-active="false"', live_power)
+        self.assertIn('id="flow-hub" class="hub-outer"', live_power)
+        svg_start = live_power.index('<svg id="diagram-flow"')
         svg_end = live_power.index("</svg>", svg_start) + len("</svg>")
         svg = ElementTree.fromstring(live_power[svg_start:svg_end])
-        for kind in ("solar", "grid", "battery", "house", "car"):
+        self.assertEqual(svg.get("viewBox"), "0 0 760 760")
+        self.assertEqual([child.tag for child in svg], ["g"] * 6)
+        self.assertEqual(svg.findall(".//marker"), [])
+        for kind in ("solar", "grid", "battery", "house", "car", "heat-pump"):
             with self.subTest(kind=kind):
-                marker = svg.find(f"./defs/marker[@id='mini-flow-{kind}-arrow']")
-                self.assertEqual(marker.get("class"), f"{kind}-reading")
-                self.assertEqual(marker.get("orient"), "auto-start-reverse")
-                node = svg.find(f"./g[@id='mini-flow-{kind}-node']")
-                self.assertIn(f"{kind}-reading", node.get("class").split())
-                spoke = svg.find(f"./g/path[@id='mini-flow-{kind}']/..")
-                self.assertEqual(spoke.get("class"), f"{kind}-reading")
-                inbound, outbound = spoke.findall("circle")
-                for dot, direction, points, opacity in (
-                    (inbound, "in", "0;1;1", "1;0;1"), (outbound, "out", "1;1;0", "0;1;0"),
-                ):
-                    self.assertIn(f"mini-flow-dot--{direction}", dot.get("class").split())
+                self.assertIn(f'id="power-{kind}" class="node node--{kind}', live_power)
+                link = svg.find(f"./g[@class='{kind}-reading']")
+                path = link.find(f"path[@id='track-{kind}']")
+                self.assertEqual(path.get("class"), "flow-track")
+                self.assertEqual([child.tag for child in link], ["defs", "path", "g", "g"])
+                shape = link.find(f"defs/g[@id='flow-dot-shape-{kind}']")
+                self.assertEqual([child.tag for child in shape], ["ellipse", "ellipse", "circle"])
+                self.assertEqual(shape.find("circle").get("r"), "4.5")
+                for direction, points, opacity in (("in", "0;1;1", "1;0;1"), ("out", "0;0;1", "0;1;0")):
+                    dot = link.find(f"g[@class='flow-dot flow-dot--{direction}']")
+                    self.assertEqual(dot.find("use").get("href"), f"#flow-dot-shape-{kind}")
                     motion = dot.find("animateMotion")
-                    self.assertEqual(motion.find("mpath").get("href"), f"#mini-flow-{kind}")
+                    path_id = f"#track-{kind}" if direction == "in" else f"#track-{kind}-reverse"
+                    self.assertEqual(motion.find("mpath").get("href"), path_id)
                     self.assertEqual(motion.get("keyPoints"), points)
-                    self.assertEqual(motion.get("keyTimes"), "0;0.5;1")
+                    self.assertEqual(motion.get("rotate"), "auto")
                     self.assertEqual(dot.find("animate").get("values"), opacity)
 
-    def test_battery_details_follow_power_in_the_same_reading(self):
+    def test_tiles_contain_their_labels_and_readings(self):
+        with dashboard.app.test_client() as client:
+            html = client.get("/").get_data(as_text=True)
+        for kind, label, power in (
+            ("solar", "solar-label", "p_pv"), ("house", "house-power-label", "p_load"),
+            ("grid", "grid-direction", "p_grid"), ("battery", "battery-direction", "p_batt"),
+            ("car", "car-label", "p_car"), ("heat-pump", "heat-pump-power-label", "p_heat_pump"),
+        ):
+            with self.subTest(kind=kind):
+                tile = html.index(f'<div id="power-{kind}"')
+                end = html.index("\n                </div>", tile)
+                readout = html[tile:end]
+                self.assertIn('<div class="node-readout">', readout)
+                self.assertIn(f'<span id="{label}">', readout)
+                self.assertIn(f'id="{power}" class="value"', readout)
+
+    def test_battery_tile_shows_power_and_direction_only(self):
         with dashboard.app.test_client() as client:
             html = client.get("/").get_data(as_text=True)
         start = html.index('<div id="power-battery"')
-        end = html.index("</div>", start)
+        end = html.index("\n                </div>", start)
         row = html[start:end]
-        self.assertLess(row.index('<dd id="p_batt"'), row.index('<dd id="battery-reading"'))
-        details = row[row.index('<dd id="battery-reading"'):]
-        self.assertIn('id="soc"', details)
-        self.assertIn('id="battery-temp"', details)
+        self.assertIn('id="p_batt"', row)
+        self.assertIn('id="battery-direction"', row)
+        for id_ in ("soc", "battery-temp", "battery-fill", "battery-stale"):
+            self.assertNotIn(f'id="{id_}"', row)
+
+    def test_devices_keep_primary_readings_with_the_title_and_one_summary_below(self):
+        with dashboard.app.test_client() as client:
+            html = client.get("/").get_data(as_text=True)
+        start = html.index('id="devices-heading"')
+        end = html.index('id="energy-totals-heading"', start)
+        devices = html[start:end]
+        self.assertIn('class="dashboard-panel devices-panel" aria-labelledby="devices-heading"', html)
+        self.assertIn('<div class="device-list">', devices)
+        for id_, primary, fields in (
+            ("viessmann-card", "viessmann-water", ("viessmann-activity", "viessmann-connect")),
+            ("battery-device-card", "battery-device-soc", ("battery-device-temp-value",)),
+            ("polestar-card", "polestar-card-soc", ("polestar-card-range", "polestar-card-status")),
+            ("wattpilot-energy-card", "wattpilot-mode", ("wattpilot-energy-today", "wattpilot-energy-7d")),
+        ):
+            with self.subTest(id=id_):
+                card_start = devices.index(f'<article id="{id_}"')
+                card_end = devices.index("</article>", card_start) + len("</article>")
+                card = ElementTree.fromstring(devices[card_start:card_end].replace(" hidden>", ' hidden="">'))
+                self.assertEqual([child.tag for child in card], ["div", "p"])
+                header = card.find("div[@class='device-heading']")
+                self.assertEqual([child.tag for child in header], ["h3", "strong"])
+                self.assertEqual(header[1].get("id"), primary)
+                self.assertEqual(header[1].get("class"), "device-primary")
+                summary = card.find("p[@class='device-summary supporting-text']")
+                self.assertIsNotNone(summary)
+                for field in fields:
+                    self.assertIsNotNone(summary.find(f".//*[@id='{field}']"))
 
     def test_pwa_static_assets_are_available(self):
         assets = (

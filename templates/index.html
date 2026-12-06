@@ -15,7 +15,7 @@
     <link rel="icon" href="{{ url_for('app_asset', filename='icons/icon-192.png') }}" sizes="192x192">
     <link rel="apple-touch-icon" href="{{ url_for('app_asset', filename='icons/apple-touch-icon.png') }}">
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=18) }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=36) }}">
     <link rel="stylesheet" href="{{ url_for('app_asset', filename='pwa.css') }}">
 </head>
 
@@ -47,146 +47,128 @@
                 <h2 id="live-power-heading">Live power</h2>
                 <p id="power-status" class="supporting-text" role="status">Waiting for readings</p>
             </div>
-            <div class="power-flow">
-                <div class="power-channel power-input-channel">
-                    <h3 id="power-inputs-heading">Power in</h3>
-                    <dl id="power-inputs" class="power-readings" aria-labelledby="power-inputs-heading">
-                        <div class="power-reading solar-reading">
-                            <dt><i class="fas fa-sun" aria-hidden="true"></i>Solar</dt>
-                            <dd id="p_pv" class="reading-value">-- W</dd>
-                        </div>
-                        <div id="power-grid" class="power-reading grid-reading" hidden>
-                            <dt><i class="fas fa-plug-circle-bolt" aria-hidden="true"></i><span id="grid-direction">Grid import</span></dt>
-                            <dd id="p_grid" class="reading-value">-- W</dd>
-                        </div>
-                    </dl>
-                </div>
-                <svg id="mini-flow" class="mini-flow" viewBox="0 0 240 140" width="240" height="140"
-                     data-live="false" data-car-active="false" aria-hidden="true" focusable="false">
-                    {% macro flow_dots(kind) %}
-                    {% for direction, positions, opacity in (('in', '0;1;1', '1;0;1'), ('out', '1;1;0', '0;1;0')) %}
-                    <circle class="mini-flow-dot mini-flow-dot--{{ direction }}" r="2.8">
-                        <animateMotion begin="0s" dur="2.4s" repeatCount="indefinite" calcMode="linear"
-                                       keyPoints="{{ positions }}" keyTimes="0;0.5;1">
-                            <mpath href="#mini-flow-{{ kind }}" />
-                        </animateMotion>
-                        <animate attributeName="opacity" begin="0s" dur="2.4s" repeatCount="indefinite"
-                                 calcMode="discrete" values="{{ opacity }}" keyTimes="0;0.5;1" />
-                    </circle>
-                    {% endfor %}
-                    {% endmacro %}
-                    <defs>
-                        {% for kind in ('solar', 'grid', 'battery', 'house', 'car') %}
-                        <marker id="mini-flow-{{ kind }}-arrow" class="{{ kind }}-reading"
-                                viewBox="0 0 6 6" refX="5" refY="3"
-                                markerWidth="6" markerHeight="6" markerUnits="userSpaceOnUse"
-                                orient="auto-start-reverse">
-                            <path class="mini-flow-arrow" d="M0 0 6 3 0 6Z" />
-                        </marker>
+            <div id="power-diagram" class="diagram-board" data-live="false" data-car-active="false" data-heat-pump-visible="false">
+                <svg id="diagram-flow" class="diagram-flow" viewBox="0 0 760 760" aria-hidden="true" focusable="false">
+                    {% for kind in ('solar', 'grid', 'battery', 'house', 'car', 'heat-pump') %}
+                    <g class="{{ kind }}-reading">
+                        <defs>
+                            <path id="track-{{ kind }}-reverse" />
+                            <g id="flow-dot-shape-{{ kind }}" transform="scale(1.2)">
+                                <ellipse cx="-12" rx="14" ry="3" opacity="0.12" />
+                                <ellipse cx="-7" rx="10" ry="4" opacity="0.36" />
+                                <circle r="4.5" />
+                            </g>
+                        </defs>
+                        <path id="track-{{ kind }}" class="flow-track" />
+                        {% for direction, positions, opacity in (('in', '0;1;1', '1;0;1'), ('out', '0;0;1', '0;1;0')) %}
+                        <g class="flow-dot flow-dot--{{ direction }}">
+                            <use href="#flow-dot-shape-{{ kind }}" />
+                            <animateMotion begin="0s" dur="3.6s" repeatCount="indefinite" calcMode="linear"
+                                           keyPoints="{{ positions }}" keyTimes="0;0.5;1" rotate="auto">
+                                <mpath href="#track-{{ kind }}{% if direction == 'out' %}-reverse{% endif %}" />
+                            </animateMotion>
+                            <animate attributeName="opacity" begin="0s" dur="3.6s" repeatCount="indefinite"
+                                     calcMode="discrete" values="{{ opacity }}" keyTimes="0;0.5;1" />
+                        </g>
                         {% endfor %}
-                    </defs>
-                    <g class="solar-reading">
-                        <path id="mini-flow-solar" class="mini-flow-path" d="M69.8 35.3 L109.2 61.7" />
-                        {{ flow_dots('solar') }}
                     </g>
-                    <g class="grid-reading">
-                        <path id="mini-flow-grid" class="mini-flow-path" d="M70.4 96.7 L108.6 75.3" />
-                        {{ flow_dots('grid') }}
-                    </g>
-                    <g class="battery-reading">
-                        <path id="mini-flow-battery" class="mini-flow-path" d="M169.6 96.7 L131.4 75.3" />
-                        {{ flow_dots('battery') }}
-                    </g>
-                    <g class="house-reading">
-                        <path id="mini-flow-house" class="mini-flow-path" d="M170.2 35.3 L130.8 61.7" />
-                        {{ flow_dots('house') }}
-                    </g>
-                    <g id="mini-flow-car-link" class="car-reading">
-                        <path id="mini-flow-car" class="mini-flow-path" d="M120 37 L120 56" />
-                        {{ flow_dots('car') }}
-                    </g>
-                    <circle class="mini-flow-hub" cx="120" cy="69" r="9" />
-                    <path class="mini-flow-hub-icon" d="M121 63 116 70 H120 L119 75 124 68 H120Z" />
-                    <g id="mini-flow-solar-node" class="mini-flow-node solar-reading" transform="translate(59 28)">
-                        <circle r="10" />
-                        <path d="M-5-3 H5 L6 3 H-6Z M-2 0 H2 M0-3 V3 M0 3 V5 M-3 5 H3" />
-                        <text y="25">Solar</text>
-                    </g>
-                    <g id="mini-flow-grid-node" class="mini-flow-node grid-reading" transform="translate(59 103)">
-                        <circle r="10" />
-                        <path d="M1-6-4 1 H0 L-1 6 4-1 H0Z" />
-                        <text y="25">Grid</text>
-                    </g>
-                    <g id="mini-flow-battery-node" class="mini-flow-node battery-reading" transform="translate(181 103)">
-                        <circle r="10" />
-                        <path d="M-6-3 H5 V3 H-6Z M5-1 H7 V1 H5 M-3 0 H2" />
-                        <text y="25">Battery</text>
-                    </g>
-                    <g id="mini-flow-house-node" class="mini-flow-node house-reading" transform="translate(181 28)">
-                        <circle r="10" />
-                        <path d="M-6-1 0-6 6-1 M-4-2 V5 H4 V-2 M-1 5 V1 H1 V5" />
-                        <text id="mini-flow-house-label" y="25">House</text>
-                    </g>
-                    <g id="mini-flow-car-node" class="mini-flow-node car-reading" transform="translate(120 24)">
-                        <circle r="10" />
-                        <path d="M-6 3 V0 L-4-1-2-4 H2 L4-1 6 0 V3Z M-4 3 V5 M4 3 V5 M-4-1 H4" />
-                        <text y="-13">Car</text>
-                    </g>
+                    {% endfor %}
                 </svg>
-                <div class="power-channel power-output-channel">
-                    <h3 id="power-outputs-heading">Power out</h3>
-                    <dl id="power-outputs" class="power-readings" aria-labelledby="power-outputs-heading">
-                        <div class="power-reading house-reading">
-                            <dt><i class="fas fa-house-chimney" aria-hidden="true"></i><span id="house-power-label">House</span></dt>
-                            <dd id="p_load" class="reading-value">-- W</dd>
-                        </div>
-                        <div id="power-car" class="power-reading car-reading" hidden>
-                            <dt><i class="fas fa-car-side" aria-hidden="true"></i>Car charging</dt>
-                            <dd id="p_car" class="reading-value">-- W</dd>
-                        </div>
-                        <div id="power-battery" class="power-reading battery-reading" hidden>
-                            <dt><i class="fas fa-battery-half" aria-hidden="true"></i><span id="battery-direction">Battery charging</span></dt>
-                            <dd id="p_batt" class="reading-value">-- W</dd>
-                            <dd id="battery-reading" class="battery-details supporting-text" hidden>
-                                <strong id="soc" title="Battery state of charge"></strong>
-                                <span id="battery-temp" title="Battery cell temperature" hidden></span>
-                                <span id="battery-stale" hidden> · Last reading</span>
-                            </dd>
-                        </div>
-                    </dl>
+
+                <div id="power-solar" class="node node--solar solar-reading" role="group" aria-labelledby="solar-label">
+                    <div class="node-readout">
+                        <div class="node-caption"><i class="fas fa-solar-panel" aria-hidden="true"></i><span id="solar-label">Solar</span></div>
+                        <div id="p_pv" class="value">-- W</div>
+                    </div>
+                </div>
+
+                <div id="power-house" class="node node--house house-reading" role="group" aria-labelledby="house-power-label">
+                    <div class="node-readout">
+                        <div class="node-caption"><i class="fas fa-house-chimney" aria-hidden="true"></i><span id="house-power-label">House</span></div>
+                        <div id="p_load" class="value">-- W</div>
+                    </div>
+                </div>
+
+                <div id="power-grid" class="node node--grid grid-reading" role="group" aria-labelledby="grid-direction">
+                    <div class="node-readout">
+                        <div class="node-caption"><i class="fas fa-plug-circle-bolt" aria-hidden="true"></i><span id="grid-direction">Grid</span></div>
+                        <div id="p_grid" class="value">-- W</div>
+                    </div>
+                </div>
+
+                <div id="power-battery" class="node node--battery battery-reading" role="group" aria-labelledby="battery-direction">
+                    <div class="node-readout">
+                        <div class="node-caption"><i class="fas fa-battery-half" aria-hidden="true"></i><span id="battery-direction">Battery</span></div>
+                        <div id="p_batt" class="value">-- W</div>
+                    </div>
+                </div>
+
+                <div id="power-car" class="node node--car car-reading" role="group" aria-labelledby="car-label" hidden>
+                    <div class="node-readout">
+                        <div class="node-caption"><i class="fas fa-car-side" aria-hidden="true"></i><span id="car-label">Car charging</span></div>
+                        <div id="p_car" class="value">-- W</div>
+                    </div>
+                </div>
+
+                <div id="power-heat-pump" class="node node--heat-pump heat-pump-reading" role="group" aria-labelledby="heat-pump-power-label" hidden>
+                    <div class="node-readout">
+                        <div class="node-caption"><i class="fas fa-fire" aria-hidden="true"></i><span id="heat-pump-power-label">Heat pump</span></div>
+                        <div id="p_heat_pump" class="value">— W</div>
+                    </div>
+                </div>
+
+                <div class="hub" aria-hidden="true">
+                    <div id="flow-hub" class="hub-outer"><i class="fas fa-bolt"></i></div>
                 </div>
             </div>
-            <div id="grid-state" class="power-notes supporting-text" hidden></div>
         </section>
 
-        <section class="dashboard-panel" aria-labelledby="devices-heading">
+        <section class="dashboard-panel devices-panel" aria-labelledby="devices-heading">
             <div class="section-header"><h2 id="devices-heading">Devices</h2></div>
             <p id="devices-empty" class="supporting-text">Waiting for readings</p>
             <div class="device-list">
                 <article id="viessmann-card" class="device" aria-label="Heat pump" hidden>
-                    <div class="device-reading">
-                        <h3><i class="fas fa-droplet" aria-hidden="true"></i><span id="viessmann-water-label">Hot water</span></h3>
-                        <strong id="viessmann-water" class="reading-value" hidden></strong>
+                    <div class="device-heading">
+                        <h3><i class="fas fa-droplet" aria-hidden="true"></i>Hot water</h3>
+                        <strong id="viessmann-water" class="device-primary" hidden></strong>
                     </div>
-                    <div id="viessmann-activity" class="viessmann-activity" data-state="unknown" role="status">Activity unavailable</div>
-                    <div id="viessmann-status" class="viessmann-status" role="status"></div>
-                    <a id="viessmann-connect" class="viessmann-connect" href="/viessmann/connect" hidden>Connect Viessmann</a>
+                    <p class="device-summary supporting-text">
+                        <span id="viessmann-water-stale" hidden>Last reading</span>
+                        <span id="viessmann-activity" class="viessmann-activity" data-state="unknown" role="status">Activity unavailable</span>
+                        <span id="viessmann-status" class="viessmann-status" role="status"></span>
+                        <a id="viessmann-connect" class="viessmann-connect" href="/viessmann/connect" hidden>Connect Viessmann</a>
+                    </p>
+                </article>
+                <article id="battery-device-card" class="device battery-reading" hidden>
+                    <div class="device-heading">
+                        <h3><i class="fas fa-battery-half" aria-hidden="true"></i>Home battery</h3>
+                        <strong id="battery-device-soc" class="device-primary" title="Battery state of charge" hidden></strong>
+                    </div>
+                    <p class="device-summary supporting-text">
+                        <span id="battery-device-temp" hidden>Cell temperature: <span id="battery-device-temp-value"></span></span>
+                        <span id="battery-device-stale" hidden>Last readings</span>
+                    </p>
                 </article>
                 <article id="polestar-card" class="device" hidden>
-                    <div class="device-reading">
+                    <div class="device-heading">
                         <h3><i class="fas fa-car-side" aria-hidden="true"></i>Polestar</h3>
-                        <strong id="polestar-card-soc" class="reading-value" hidden></strong>
+                        <strong id="polestar-card-soc" class="device-primary" hidden></strong>
                     </div>
-                    <p id="polestar-card-range" class="supporting-text" hidden></p>
-                    <p id="polestar-card-status" class="supporting-text">Status unavailable</p>
+                    <p class="device-summary supporting-text">
+                        <span id="polestar-card-range" hidden></span>
+                        <span id="polestar-card-status">Status unavailable</span>
+                    </p>
                 </article>
                 <article id="wattpilot-energy-card" class="device" hidden>
-                    <div class="device-reading">
+                    <div class="device-heading">
                         <h3><i class="fas fa-charging-station" aria-hidden="true"></i>Wattpilot</h3>
-                        <strong id="wattpilot-mode" class="reading-value"></strong>
+                        <strong id="wattpilot-mode" class="device-primary"></strong>
                     </div>
-                    <p id="wattpilot-status" class="supporting-text"></p>
-                    <p class="supporting-text"><span id="wattpilot-energy-today"></span> today · <span id="wattpilot-energy-7d"></span> in 7 days</p>
+                    <p class="device-summary supporting-text">
+                        <span id="wattpilot-status"></span>
+                        <span><span id="wattpilot-energy-today"></span> today</span>
+                        <span><span id="wattpilot-energy-7d"></span> last 7 days</span>
+                    </p>
                 </article>
             </div>
         </section>
@@ -233,7 +215,7 @@
     </section>
 </main>
 
-<script src="{{ url_for('static', filename='js/dashboard.js', v=18) }}"></script>
+<script src="{{ url_for('static', filename='js/dashboard.js', v=36) }}"></script>
 <script src="{{ url_for('app_asset', filename='pwa.js') }}"></script>
 
 </body>
