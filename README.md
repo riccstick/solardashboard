@@ -64,8 +64,12 @@ before upgrading if you need to roll back. Earlier timestamps in
 the repeated fall-back hour cannot be separated retroactively.
 
 Wattpilot energy delivered to the car is integrated from live charging power
-into five-minute buckets. The dashboard shows today's total, the last seven
-calendar days, and live car power only while charging is active.
+into five-minute UTC buckets. The dashboard shows today's total, the last
+seven site calendar days, and live car power only while charging is active.
+On upgrade, legacy Wattpilot energy timestamps are converted from the recording
+server's time zone, which defaults to the current server's zone. If you copied
+the database from a server in a different zone, set `WATTPILOT_LEGACY_TIMEZONE`
+to its original IANA zone before the first start. Keep a backup before upgrading.
 
 The overview separates the live power diagram from device status. Compact tiles
 show each reading, with static lines connecting them to the hub. Moving dots
@@ -111,20 +115,24 @@ dashboard. You can close the tunnel after authorization.
 
 The integration reads the first heating device and polls every five minutes.
 The dashboard header shows the outside temperature when available. The heat
-pump card shows the hot-water temperature and the last reported activity.
+pump card shows hot-water temperature, the normal target, the next configured
+window in the site time zone, and the last reported activity. A scheduled
+window does not guarantee that the heat pump will start.
 “Likely heating the house” means the compressor was running and the hot-water
 cycle was off. The API does not directly confirm space heating, and cloud
 readings may be delayed.
 
-Live power adds a Heat pump tile when Viessmann reports activity. It shows a separate
-flow only with a recent electrical power reading that fits within the remaining
-inverter load after car charging. This assumes the heat pump is on the inverter's
-site meter; the split is approximate because Viessmann updates less often. A dash
-means no usable power reading. Compressor activity alone is not used to estimate watts.
+Open **Heating history** from Devices, even without Viessmann credentials, for hourly comparisons of heat pump
+activity, solar, grid import and export, and Wattpilot charging. A same-hour
+match does not prove that the devices ran at the same moment. Activity counts
+are polls, not runtime or electrical watts. The detail page shows compressor
+counters and ranks typical export windows only when all 12 five-minute meter
+buckets are present. Legacy charging buckets from an ambiguous fall-back hour
+stay in the energy totals but are excluded from the hourly comparison.
 
-History collection continues. The `/history/viessmann` endpoint still returns
-hourly solar, export, and heat pump data for analysis. Activity counts are
-polls, not measured runtime. Some Vitocal 300-G gateways [do not expose electrical consumption](https://community.viessmann.de/t5/The-Viessmann-API/Energy-consumption-for-Viessmann-heat-pump-300G/td-p/289425).
+The `/history/viessmann` endpoint returns hourly data and a weekly profile for
+analysis. Heat pump draw stays in House on Live power. Some Vitocal 300-G
+gateways [do not expose electrical consumption](https://community.viessmann.de/t5/The-Viessmann-API/Energy-consumption-for-Viessmann-heat-pump-300G/td-p/289425).
 The integration never changes heating settings.
 
 ## Local simulation

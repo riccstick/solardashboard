@@ -10,17 +10,67 @@ import secrets
 import tempfile
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from datetime import time as wall_time
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
 import requests
+
+from site_time import as_utc, site_timezone
 
 AUTHORIZE_URL = "https://iam.viessmann-climatesolutions.com/idp/v3/authorize"
 TOKEN_URL = "https://iam.viessmann-climatesolutions.com/idp/v3/token"
 API_URL = "https://api.viessmann-climatesolutions.com/iot/v2"
 DEFAULT_REDIRECT_URI = "http://localhost:8000/viessmann/callback"
 AUTH_TIMEOUT_SECONDS = 600
+SCHEDULE_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def next_hot_water_window(entries, now, zone):
+    """Find the next scheduled start in the site's wall time."""
+    if not isinstance(entries, dict):
+        return None
+
+    def minutes(value):
+        if not isinstance(value, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+            return None
+        hour, minute = map(int, value.split(":"))
+        return 60 * hour + minute
+
+    now = as_utc(now, zone)
+    today = now.astimezone(zone).date()
+    for offset in range(8):
+        day = today + timedelta(days=offset)
+        periods = entries.get(SCHEDULE_DAYS[day.weekday()])
+        if not isinstance(periods, list):
+            continue
+        midnight = datetime.combine(day, wall_time.min, zone)
+        candidates = []
+        for period in periods:
+            if not isinstance(period, dict):
+                continue
+            start_minute = minutes(period.get("start"))
+            end_minute = 1440 if period.get("end") == "24:00" else minutes(period.get("end"))
+            if start_minute is None or end_minute is None or start_minute == end_minute:
+                continue
+            start = midnight + timedelta(minutes=start_minute)
+            end = midnight + timedelta(minutes=end_minute + (1440 if end_minute < start_minute else 0))
+            start_utc, end_utc = (as_utc(moment, zone) for moment in (start, end))
+            # The controller's behavior in a skipped clock hour is unknown.
+            if any(real.astimezone(zone).replace(tzinfo=None) != local.replace(tzinfo=None)
+                   for real, local in ((start_utc, start), (end_utc, end))):
+                continue
+            if start_utc > now and end_utc > start_utc:
+                candidates.append((start, end))
+        if candidates:
+            start, end = min(candidates)
+            return {
+                "weekday": start.strftime("%a"),
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+            }
+    return None
 
 
 class ViessmannError(Exception):
@@ -35,12 +85,13 @@ class ViessmannMonitor:
     """Poll the latest supported heating readings without controlling the device."""
 
     def __init__(self, client_id, redirect_uri, token_file, interval=300, *,
-                 sample_recorder=None, start_thread=True):
+                 sample_recorder=None, start_thread=True, site_zone=None):
         self.client_id = (client_id or "").strip()
         self.redirect_uri = redirect_uri or DEFAULT_REDIRECT_URI
         self.token_file = Path(token_file)
         self.interval = max(60, interval)
         self.sample_recorder = sample_recorder
+        self.site_zone = site_zone or site_timezone(None)
         self.lock = threading.RLock()
         self.network_lock = threading.RLock()
         self.wake = threading.Event()
@@ -306,7 +357,7 @@ class ViessmannMonitor:
                      or str(feature["deviceId"]) == target["device_id"])]
 
     @staticmethod
-    def parse_features(features):
+    def parse_features(features, *, now=None, site_zone=None):
         available = {
             feature.get("feature"): feature for feature in features
             if isinstance(feature.get("feature"), str)
@@ -373,10 +424,24 @@ class ViessmannMonitor:
             compressor = None
         dhw = prop("heating.dhw.charging", "active").get("value")
         mode = prop(f"heating.circuits.{circuit}.operating.modes.active").get("value")
+        window = None
+        if prop("heating.dhw.schedule", "active").get("value") is True:
+            window = next_hot_water_window(
+                prop("heating.dhw.schedule", "entries").get("value"),
+                now or datetime.now(timezone.utc), site_zone or site_timezone(None),
+            )
+        stats = "heating.compressors.0.statistics"
+        starts = number(prop(stats, "starts"))
+        hours_data = prop(stats, "hours")
+        hours = number(hours_data) if hours_data.get("unit") in ("hour", "h") else None
         return {
             "outside_temp_c": temperature("heating.sensors.temperature.outside"),
             "hot_water_temp_c": temperature("heating.dhw.sensors.temperature.dhwCylinder",
                                             "heating.dhw.sensors.temperature.dhwCylinder.top"),
+            "hot_water_target_c": temperature("heating.dhw.temperature.main"),
+            "hot_water_next_window": window,
+            "compressor_starts": int(starts) if starts is not None and starts >= 0 and starts.is_integer() else None,
+            "compressor_hours": hours if hours is not None and hours >= 0 else None,
             "supply_temp_c": temperature(f"heating.circuits.{circuit}.sensors.temperature.supply"),
             "room_temp_c": temperature(f"heating.circuits.{circuit}.sensors.temperature.room"),
             "heating_mode": mode if isinstance(mode, str) else None,
@@ -412,8 +477,9 @@ class ViessmannMonitor:
             return max(self.interval, self.blocked_until - time.time())
         try:
             with self.network_lock:
-                readings = self.parse_features(self._features())
+                features = self._features()
                 collected_at = datetime.now(timezone.utc)
+                readings = self.parse_features(features, now=collected_at, site_zone=self.site_zone)
                 snapshot = {
                     "configured": True, "connected": True, "authorization_required": False,
                     "message": ("Connected" if any(value is not None for value in readings.values())

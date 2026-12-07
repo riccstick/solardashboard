@@ -472,13 +472,14 @@ class ApiAndRouteTests(unittest.TestCase):
         self.assertIn('id="power-diagram" class="diagram-board"', live_power)
         self.assertIn('data-live="false" data-car-active="false"', live_power)
         self.assertIn('id="flow-hub" class="hub-outer"', live_power)
+        self.assertNotIn('id="power-heat-pump"', live_power)
         svg_start = live_power.index('<svg id="diagram-flow"')
         svg_end = live_power.index("</svg>", svg_start) + len("</svg>")
         svg = ElementTree.fromstring(live_power[svg_start:svg_end])
         self.assertEqual(svg.get("viewBox"), "0 0 760 760")
-        self.assertEqual([child.tag for child in svg], ["g"] * 6)
+        self.assertEqual([child.tag for child in svg], ["g"] * 5)
         self.assertEqual(svg.findall(".//marker"), [])
-        for kind in ("solar", "grid", "battery", "house", "car", "heat-pump"):
+        for kind in ("solar", "grid", "battery", "house", "car"):
             with self.subTest(kind=kind):
                 self.assertIn(f'id="power-{kind}" class="node node--{kind}', live_power)
                 link = svg.find(f"./g[@class='{kind}-reading']")
@@ -504,7 +505,7 @@ class ApiAndRouteTests(unittest.TestCase):
         for kind, label, power in (
             ("solar", "solar-label", "p_pv"), ("house", "house-power-label", "p_load"),
             ("grid", "grid-direction", "p_grid"), ("battery", "battery-direction", "p_batt"),
-            ("car", "car-label", "p_car"), ("heat-pump", "heat-pump-power-label", "p_heat_pump"),
+            ("car", "car-label", "p_car"),
         ):
             with self.subTest(kind=kind):
                 tile = html.index(f'<div id="power-{kind}"')
@@ -534,9 +535,9 @@ class ApiAndRouteTests(unittest.TestCase):
         self.assertIn('class="dashboard-panel devices-panel" aria-labelledby="devices-heading"', html)
         self.assertIn('<div class="device-list">', devices)
         for id_, primary, fields in (
-            ("viessmann-card", "viessmann-water", ("viessmann-activity", "viessmann-connect")),
+            ("viessmann-card", "viessmann-water", ("viessmann-activity", "viessmann-window", "viessmann-connect")),
             ("battery-device-card", "battery-device-soc", ("battery-device-temp-value",)),
-            ("polestar-card", "polestar-card-soc", ("polestar-card-range", "polestar-card-status")),
+            ("polestar-card", "polestar-readout", ("polestar-card-status",)),
             ("wattpilot-energy-card", "wattpilot-mode", ("wattpilot-energy-today", "wattpilot-energy-7d")),
         ):
             with self.subTest(id=id_):
@@ -548,6 +549,10 @@ class ApiAndRouteTests(unittest.TestCase):
                 self.assertEqual([child.tag for child in header], ["h3", "strong"])
                 self.assertEqual(header[1].get("id"), primary)
                 self.assertEqual(header[1].get("class"), "device-primary")
+                if id_ == "polestar-card":
+                    self.assertEqual([child.get("id") for child in header[1]], [
+                        "polestar-card-soc", "polestar-card-range",
+                    ])
                 summary = card.find("p[@class='device-summary supporting-text']")
                 self.assertIsNotNone(summary)
                 for field in fields:

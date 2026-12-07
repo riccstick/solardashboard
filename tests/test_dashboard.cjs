@@ -33,7 +33,6 @@ function dashboard() {
     const board = nodes.get("power-diagram");
     board.dataset.live = "false";
     board.dataset.carActive = "false";
-    board.dataset.heatPumpVisible = "false";
     const svg = nodes.get("diagram-flow");
     svg.viewBox = { baseVal: { width: 760, height: 760 } };
     let boardWidth = 380;
@@ -44,16 +43,16 @@ function dashboard() {
     });
     const clamp = (min, size, max) => Math.min(max, Math.max(min, size));
     nodes.get("flow-hub").getBoundingClientRect = () => box(0.5, 0.44, clamp(28, boardWidth * 0.06, 44));
-    const tileHeights = { solar: 51, grid: 51, battery: 51, house: 51, car: 51, "heat-pump": 51 };
+    const tileHeights = { solar: 51, grid: 51, battery: 51, house: 51, car: 51 };
     for (const [kind, x, y] of [
         ["solar", 0.22, 0.24], ["grid", 0.22, 0.64],
-        ["battery", 0.78, 0.64], ["house", 0.78, 0.24], ["car", 0.5, 0.86], ["heat-pump", 0.5, 0.13],
+        ["battery", 0.78, 0.64], ["house", 0.78, 0.24], ["car", 0.5, 0.13],
     ]) {
         nodes.set(`track-${kind}`, element());
         nodes.set(`track-${kind}-reverse`, element());
         nodes.set(`flow-dot-shape-${kind}`, element());
         nodes.get(`power-${kind}`).getBoundingClientRect = () => {
-            const compactTop = boardWidth <= 380 && board.dataset.heatPumpVisible === "true"
+            const compactTop = boardWidth <= 380 && board.dataset.carActive === "true"
                 && (kind === "solar" || kind === "house");
             return box(x, compactTop ? 0.35 : y, clamp(98, boardWidth * 0.23, 150), tileHeights[kind]);
         };
@@ -151,6 +150,32 @@ test("pump states distinguish known compressor-off from missing activity", () =>
     assert.equal(ui.node("viessmann-activity").textContent, "Compressor off");
     ui.updateHeatPump({ ...waterCycle, hot_water_charging: false, compressor_active: null });
     assert.equal(ui.node("viessmann-activity").textContent, "Activity unavailable");
+});
+
+test("hot-water target shares the temperature readout and disappears when disconnected", () => {
+    const ui = dashboard();
+    const nextWindow = { weekday: "Tue", start: "2099-12-01T22:00:00+01:00", end: "2099-12-02T00:00:00+01:00" };
+    const reading = { ...waterCycle, hot_water_temp_c: 47.2, hot_water_target_c: 50, hot_water_next_window: nextWindow };
+    const value = ui.node("viessmann-water");
+    ui.updateHeatPump(reading);
+    assert.equal(value.hidden, false);
+    assert.equal(value.textContent, "47.2/50 °C");
+    assert.equal(ui.node("viessmann-window").textContent, "Next window Tue 22:00–24:00");
+
+    ui.updateHeatPump({ ...reading, hot_water_next_window: { ...nextWindow, start: "2020-12-01T22:00:00+01:00" } });
+    assert.equal(ui.node("viessmann-window").hidden, true);
+
+    ui.updateHeatPump({ ...reading, connected: false });
+    assert.equal(value.textContent, "47.2 °C");
+    assert.equal(ui.node("viessmann-water-stale").hidden, false);
+    assert.equal(ui.node("viessmann-window").hidden, true);
+
+    ui.updateHeatPump({ ...reading, hot_water_temp_c: null });
+    assert.equal(value.hidden, false);
+    assert.equal(value.textContent, "50 °C target");
+
+    ui.updateHeatPump(waterCycle);
+    assert.equal(value.hidden, true);
 });
 
 test("fetch timestamps do not change the live reconnect message", () => {
@@ -319,6 +344,7 @@ test("optional device cards preserve unavailable readings and verification promp
     assert.equal(ui.node("wattpilot-energy-card").hidden, true);
     assert.equal(ui.node("battery-device-card").hidden, true);
     assert.equal(ui.node("polestar-card").hidden, false);
+    assert.equal(ui.node("polestar-readout").hidden, false);
     assert.equal(ui.node("polestar-card-soc").textContent, "0%");
     assert.equal(ui.node("polestar-card-range").hidden, true);
     assert.equal(ui.node("devices-empty").hidden, true);
@@ -326,8 +352,34 @@ test("optional device cards preserve unavailable readings and verification promp
     const second = ui.poll();
     ui.replyData(1, { polestar: { configured: true, connected: false, verification_required: true } });
     await second;
+    assert.equal(ui.node("polestar-readout").hidden, true);
     assert.equal(ui.node("polestar-card-soc").hidden, true);
     assert.match(ui.node("polestar-card-status").textContent, /Sign in at polestar\.com/);
+});
+
+test("Polestar charge and range share the readout without hiding a range-only reading", async () => {
+    const ui = dashboard();
+    const polestar = { configured: true, connected: true, soc: 62, range_km: 280, charging_status: "Ready" };
+    const readout = ui.node("polestar-readout");
+    const charge = ui.node("polestar-card-soc");
+    const range = ui.node("polestar-card-range");
+    const both = ui.poll();
+    ui.replyData(0, { polestar });
+    await both;
+    assert.equal(readout.hidden, false);
+    assert.equal(charge.hidden, false);
+    assert.equal(charge.textContent, "62%");
+    assert.equal(range.hidden, false);
+    assert.equal(range.textContent, "280 km");
+    assert.equal(ui.node("polestar-card-status").textContent, "Ready");
+
+    const rangeOnly = ui.poll();
+    ui.replyData(1, { polestar: { ...polestar, soc: null, range_km: 0 } });
+    await rangeOnly;
+    assert.equal(readout.hidden, false);
+    assert.equal(charge.hidden, true);
+    assert.equal(range.hidden, false);
+    assert.equal(range.textContent, "0 km");
 });
 
 test("the Home battery card shows available readings and marks cached values", async () => {
@@ -536,76 +588,25 @@ test("dot and tail size grows with power magnitude without changing the track", 
     }
 });
 
-test("heat pump watts are split from house load when both the pump and car are running", async () => {
+test("heat pump watts stay in House while activity stays in Devices", async () => {
     const ui = dashboard();
-    ui.resize(274, 270);
-    const track = ui.node("track-heat-pump");
-    const tile = ui.node("power-heat-pump");
     const reading = {
         p_pv_w: 4200, p_load_w: -4300,
         wattpilot: { configured: true, connected: true, status: "Charging", power_w: 2500 },
     };
     const pump = { ...waterCycle, power_w: 800, updated_at: new Date().toISOString() };
-    const idle = ui.poll();
-    ui.replyData(0, reading);
-    await idle;
-    assert.equal(tile.hidden, true);
-    assert.equal(track.getAttribute("d"), "");
-    const noPumpSolarTrack = ui.node("track-solar").getAttribute("d");
-
     const active = ui.poll();
-    ui.replyData(1, { ...reading, viessmann: pump });
+    ui.replyData(0, { ...reading, viessmann: pump });
     await active;
-    assert.equal(tile.hidden, false);
-    assert.equal(ui.node("p_heat_pump").textContent, "800 W");
     assert.equal(ui.node("p_car").textContent, "2.50 kW");
-    assert.equal(ui.node("p_load").textContent, "1.00 kW");
-    assert.equal(track.dataset.direction, "out");
-    const [, pumpEndY, , hubEndY] = track.getAttribute("d").match(/[\d.]+/g).map(Number);
-    assert.ok(pumpEndY < hubEndY);
-    assert.notEqual(ui.node("track-solar").getAttribute("d"), noPumpSolarTrack);
-
-    const stopped = ui.poll();
-    ui.replyData(2, { ...reading, viessmann: { ...pump, compressor_active: false, hot_water_charging: false, power_w: 0 } });
-    await stopped;
-    assert.equal(tile.hidden, true);
-    assert.equal(track.getAttribute("d"), "");
-    assert.equal(ui.node("track-solar").getAttribute("d"), noPumpSolarTrack);
     assert.equal(ui.node("p_load").textContent, "1.80 kW");
-    assert.equal(track.dataset.direction, "off");
+    assert.equal(ui.node("power-heat-pump"), undefined);
+    assert.equal(ui.node("track-heat-pump"), undefined);
     assert.equal(ui.node("viessmann-card").hidden, false);
-
-    const standby = ui.poll();
-    ui.replyData(3, { ...reading, viessmann: { ...pump, compressor_active: false, hot_water_charging: false, power_w: 100 } });
-    await standby;
-    assert.equal(tile.hidden, true);
-    assert.equal(ui.node("p_load").textContent, "1.80 kW");
+    assert.equal(ui.node("viessmann-activity").textContent, "Hot-water cycle active");
 });
 
-test("missing, stale or inconsistent heat pump watts do not change the live house load", async () => {
-    const ui = dashboard();
-    const track = ui.node("track-heat-pump");
-    const pump = { ...waterCycle, power_w: 800, updated_at: new Date().toISOString() };
-    const readings = [
-        [{ viessmann: { ...pump, power_w: null } }, true],
-        [{ viessmann: { ...pump, connected: false } }, false],
-        [{ viessmann: { ...pump, updated_at: new Date(Date.now() - 600_000).toISOString() } }, false],
-        [{ viessmann: { ...pump, power_w: 1900 } }, true],
-        [{ viessmann: pump, load_derived: true }, true],
-        [{ viessmann: { ...pump, compressor_active: false, hot_water_charging: false, power_w: null } }, false],
-    ];
-    for (const [index, [response, visible]] of readings.entries()) {
-        const poll = ui.poll();
-        ui.replyData(index, { p_load_w: -1800, ...response });
-        await poll;
-        assert.equal(ui.node("power-heat-pump").hidden, !visible);
-        assert.equal(ui.node("p_heat_pump").textContent, "— W");
-        assert.equal(ui.node("p_load").textContent, "1.80 kW");
-        assert.equal(track.dataset.direction, "off");
-    }
-});
-
-test("resizing repositions the lines; charging leaves the other four tiles in place", async () => {
+test("resizing repositions the lines; charging leaves the other tiles in place on wide boards", async () => {
     const ui = dashboard();
     const kinds = ["solar", "house", "grid", "battery", "car"];
     const spokes = () => kinds.map((kind) => ui.node(`track-${kind}`).attributes.d);
@@ -647,7 +648,7 @@ test("resizing repositions the lines; charging leaves the other four tiles in pl
     assert.deepEqual(chargingSpokes.slice(0, 4), resizedSpokes.slice(0, 4));
     assert.match(chargingSpokes[4], /^M 380\.0 [\d.]+ L 380\.0 [\d.]+$/);
     const [, carEndY, , hubEndY] = chargingSpokes[4].match(/[\d.]+/g).map(Number);
-    assert.ok(carEndY > hubEndY);
+    assert.ok(carEndY < hubEndY);
 
     const stale = ui.poll();
     ui.replyData(3, { ...meters, stale: true });
@@ -661,6 +662,35 @@ test("resizing repositions the lines; charging leaves the other four tiles in pl
 
     ui.resize(380);
     assert.equal(ui.node("diagram-flow").getAttribute("viewBox"), "0 0 760 760");
+    assert.deepEqual(spokes(), idleSpokes);
+});
+
+test("the top charging tile shifts the solar and house tracks only on narrow boards", async () => {
+    const ui = dashboard();
+    ui.resize(274, 270);
+    const kinds = ["solar", "house", "grid", "battery", "car"];
+    const spokes = () => kinds.map((kind) => ui.node(`track-${kind}`).getAttribute("d"));
+    const idle = ui.poll();
+    ui.replyData(0, { p_load_w: -800 });
+    await idle;
+    const idleSpokes = spokes();
+    assert.equal(idleSpokes[4], "");
+
+    const charging = ui.poll();
+    ui.replyData(1, {
+        p_load_w: -4300,
+        wattpilot: { configured: true, connected: true, status: "Charging", power_w: 3500 },
+    });
+    await charging;
+    const chargingSpokes = spokes();
+    assert.ok(chargingSpokes.every(Boolean));
+    assert.notEqual(chargingSpokes[0], idleSpokes[0]);
+    assert.notEqual(chargingSpokes[1], idleSpokes[1]);
+    assert.deepEqual(chargingSpokes.slice(2, 4), idleSpokes.slice(2, 4));
+
+    const stopped = ui.poll();
+    ui.replyData(2, { p_load_w: -800 });
+    await stopped;
     assert.deepEqual(spokes(), idleSpokes);
 });
 

@@ -1,6 +1,5 @@
 const MIN_ACTIVE_POWER_W = 15;
-const MAX_HEAT_PUMP_POWER_AGE_MS = 6 * 60 * 1000;
-const FLOW_KINDS = ["solar", "grid", "battery", "house", "car", "heat-pump"];
+const FLOW_KINDS = ["solar", "grid", "battery", "house", "car"];
 let hasFlowLayout = false;
 
 const energyCells = document.querySelectorAll(".energy-table [data-energy-field]");
@@ -84,10 +83,11 @@ function updateCar(wattpilot, polestar) {
     if (polestarConfigured) {
         const soc = polestar.connected ? optionalNumber(polestar.soc) : null;
         const range = polestar.connected ? optionalNumber(polestar.range_km) : null;
+        document.getElementById("polestar-readout").hidden = soc === null && range === null;
         document.getElementById("polestar-card-soc").hidden = soc === null;
         document.getElementById("polestar-card-range").hidden = range === null;
         if (soc !== null) setText("polestar-card-soc", `${soc.toFixed(0)}%`);
-        if (range !== null) setText("polestar-card-range", `${range.toFixed(0)} km range`);
+        if (range !== null) setText("polestar-card-range", `${range.toFixed(0)} km`);
 
         let status = "Polestar data unavailable";
         if (polestar.verification_required) {
@@ -126,9 +126,26 @@ function updateViessmann(viessmann) {
     if (!configured) return;
 
     const waterTemp = optionalNumber(viessmann.hot_water_temp_c);
-    document.getElementById("viessmann-water").hidden = waterTemp === null;
+    const target = connected ? optionalNumber(viessmann.hot_water_target_c) : null;
+    const actualText = waterTemp?.toFixed(1).replace(/\.0$/, "");
+    const targetText = target?.toFixed(1).replace(/\.0$/, "");
+    document.getElementById("viessmann-water").hidden = waterTemp === null && target === null;
     document.getElementById("viessmann-water-stale").hidden = connected || waterTemp === null;
-    if (waterTemp !== null) setText("viessmann-water", `${waterTemp.toFixed(1)} °C`);
+    if (waterTemp !== null) {
+        setText("viessmann-water", target === null ? `${actualText} °C` : `${actualText}/${targetText} °C`);
+    } else if (target !== null) {
+        setText("viessmann-water", `${targetText} °C target`);
+    }
+
+    const nextWindow = connected ? viessmann.hot_water_next_window : null;
+    const showWindow = Boolean(nextWindow && Date.parse(nextWindow.start) > Date.now());
+    document.getElementById("viessmann-window").hidden = !showWindow;
+    if (showWindow) {
+        const nextDay = nextWindow.start.slice(0, 10) !== nextWindow.end.slice(0, 10);
+        const end = nextWindow.end.slice(11, 16);
+        const endLabel = nextDay ? (end === "00:00" ? "24:00" : `${end} next day`) : end;
+        setText("viessmann-window", `Next window ${nextWindow.weekday} ${nextWindow.start.slice(11, 16)}–${endLabel}`);
+    }
 
     const [state, label] = heatPumpActivity(viessmann);
     activity.dataset.state = state;
@@ -211,8 +228,7 @@ function layoutFlowDiagram() {
         const track = document.getElementById(`track-${kind}`);
         const node = document.getElementById(`power-${kind}`);
         // The visible tracks run from each device toward the hub.
-        const hidden = (kind === "car" && board.dataset.carActive !== "true")
-            || (kind === "heat-pump" && board.dataset.heatPumpVisible !== "true");
+        const hidden = kind === "car" && board.dataset.carActive !== "true";
         const paths = hidden ? null
             : pathsBetweenBoxes(nodeBoxInSvg(node, rect, scale), hub);
         const forward = paths?.forward ?? "";
@@ -224,14 +240,11 @@ function layoutFlowDiagram() {
     hasFlowLayout = true;
 }
 
-function updateFlowDiagram(inwardPower, heatPumpActive) {
+function updateFlowDiagram(inwardPower) {
     const board = document.getElementById("power-diagram");
     const carActive = String(Math.abs(inwardPower.car) >= MIN_ACTIVE_POWER_W);
-    const heatPumpVisible = String(heatPumpActive);
-    const needsLayout = !hasFlowLayout || board.dataset.carActive !== carActive
-        || board.dataset.heatPumpVisible !== heatPumpVisible;
+    const needsLayout = !hasFlowLayout || board.dataset.carActive !== carActive;
     board.dataset.carActive = carActive;
-    board.dataset.heatPumpVisible = heatPumpVisible;
     if (needsLayout) layoutFlowDiagram();
     for (const kind of FLOW_KINDS) {
         const track = document.getElementById(`track-${kind}`);
@@ -247,43 +260,11 @@ function updateFlowDiagram(inwardPower, heatPumpActive) {
     }
 }
 
-function getHeatPumpFlow(data, remainingLoad) {
-    const reading = data.viessmann;
-    const power = reading?.power_w;
-    const age = Date.now() - Date.parse(reading?.updated_at);
-    if (!reading?.configured || !reading.connected || !(age >= -30_000 && age <= MAX_HEAT_PUMP_POWER_AGE_MS)) {
-        return { active: false, power: null };
-    }
-    const measured = Number.isFinite(power) && power >= 0;
-    const running = reading.compressor_active === true || reading.hot_water_charging === true;
-    // Use watts as an activity signal only when compressor status is unknown.
-    const runningOnPower = typeof reading.compressor_active !== "boolean" && measured && power >= MIN_ACTIVE_POWER_W;
-    if (!running && !runningOnPower) {
-        return { active: false, power: null };
-    }
-    if (!measured) {
-        return { active: true, power: null, note: "No recent electrical power reading from Viessmann" };
-    }
-    // The cloud reading and site meter update at different rates. Do not split
-    // the load when the reading cannot fit inside the current site total.
-    if (data.stale || data.load_derived || power > remainingLoad) {
-        return { active: true, power: null, note: "Heat pump reading cannot be split from the current site load" };
-    }
-    return { active: true, power, note: "Last Viessmann cloud sample; load split is approximate" };
-}
-
 function updatePowerReadings(data, carPower) {
     const houseAndCarPower = Math.abs(powerFromData(data, "p_load"));
     // The inverter's total load already includes the Wattpilot. Display the
     // remainder in House so charging power is represented only once.
-    const remainingLoad = Math.max(0, houseAndCarPower - (carPower ?? 0));
-    const heatPump = getHeatPumpFlow(data, remainingLoad);
-    const heatPumpTile = document.getElementById("power-heat-pump");
-    heatPumpTile.hidden = !heatPump.active;
-    heatPumpTile.dataset.available = String(heatPump.power !== null);
-    heatPumpTile.title = heatPump.note ?? "";
-    setText("p_heat_pump", heatPump.power === null ? "— W" : formatDisplayPower(heatPump.power));
-    const housePower = remainingLoad - (heatPump.power ?? 0);
+    const housePower = Math.max(0, houseAndCarPower - (carPower ?? 0));
     const solarPower = Math.abs(powerFromData(data, "p_pv"));
     setText("p_pv", formatDisplayPower(solarPower));
     setText("house-power-label", carPower === null ? "Total load" : "House");
@@ -326,8 +307,7 @@ function updatePowerReadings(data, carPower) {
     updateFlowDiagram({
         solar: solarPower, grid: gridAvailable ? gridPower : 0, battery: batteryPower ?? 0,
         house: -housePower, car: -(carPower ?? 0),
-        "heat-pump": -(heatPump.power ?? 0),
-    }, heatPump.active);
+    });
 }
 
 function updateClock() {

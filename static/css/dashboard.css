@@ -141,7 +141,6 @@ body {
 .battery-reading { --flow-color: #91d97a; }
 .car-reading { --flow-color: #cbb0ff; }
 .house-reading { --flow-color: var(--cool); }
-.heat-pump-reading { --flow-color: var(--heat); }
 
 .diagram-board {
     position: relative;
@@ -204,13 +203,12 @@ body {
 .node--grid { top: 64%; left: 22%; }
 .node--battery { top: 64%; left: 78%; }
 
-/* Leave room below the last row for the car without moving the other tiles. */
-.node--car { top: 86%; left: 50%; }
-.node--heat-pump { top: 13%; left: 50%; }
+.node--car { top: 13%; left: 50%; }
 
+/* Leave room for the car tile when the top row would otherwise overlap it. */
 @container (max-width: 380px) {
-    .diagram-board[data-heat-pump-visible="true"] .node--solar,
-    .diagram-board[data-heat-pump-visible="true"] .node--house { top: 35%; }
+    .diagram-board[data-car-active="true"] .node--solar,
+    .diagram-board[data-car-active="true"] .node--house { top: 35%; }
 }
 
 .node-readout {
@@ -293,6 +291,13 @@ body {
     text-align: end;
     white-space: nowrap;
 }
+#polestar-card-soc:not([hidden]) + #polestar-card-range {
+    color: var(--muted);
+    font-weight: 500;
+}
+#polestar-card-soc:not([hidden]) + #polestar-card-range:not([hidden])::before {
+    content: "· ";
+}
 .device h3 {
     margin: 0;
     font-size: 0.96rem;
@@ -312,6 +317,7 @@ body {
 .viessmann-activity[data-state="heating"],
 .viessmann-activity[data-state="running"] { color: var(--heat); }
 .viessmann-connect { color: var(--heat); }
+.dashboard-link { color: var(--cool); font-size: 0.87rem; text-underline-offset: 3px; }
 
 .energy-totals { margin-top: var(--panel-gap); }
 .energy-totals .section-header { margin-bottom: 6px; }
@@ -355,6 +361,35 @@ body {
     font-weight: 600;
     white-space: nowrap;
 }
+
+.water-activity { --flow-color: var(--cool); }
+.space-activity { --flow-color: var(--heat); }
+.heating-table { min-width: 720px; }
+.heating-table th[scope="row"] time { display: block; }
+.heating-row-note, .heating-row-match {
+    display: block;
+    color: var(--muted);
+    font-weight: 400;
+}
+.heating-row-match { color: var(--heat); }
+.heating-note { margin-top: 10px; }
+.heating-details {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+    gap: var(--panel-gap);
+    margin-top: var(--panel-gap);
+}
+.heating-readouts { margin: 0; }
+.heating-readouts > div {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 4px 12px;
+    padding-block: 6px;
+    border-bottom: 1px solid var(--line);
+}
+.heating-readouts small { color: var(--muted); }
+.heating-readouts dd { margin: 0; font-variant-numeric: tabular-nums; }
 
 .dashboard-layout [hidden] { display: none; }
 

@@ -1,9 +1,9 @@
-const CACHE_NAME = "solar-dashboard-v36";
+const CACHE_NAME = "solar-dashboard-v40";
 const APP_SHELL = [
     "/",
     "/manifest.webmanifest",
-    "/static/css/dashboard.css?v=36",
-    "/static/js/dashboard.js?v=36",
+    "/static/css/dashboard.css?v=40",
+    "/static/js/dashboard.js?v=40",
     "/app-assets/pwa.css",
     "/app-assets/pwa.js",
     "/app-assets/offline.html",
@@ -34,7 +34,7 @@ self.addEventListener("fetch", (event) => {
 
     const url = new URL(request.url);
     if (url.origin !== self.location.origin) return;
-    if (url.pathname === "/data" || url.pathname.startsWith("/history/")
+    if (url.pathname === "/data" || url.pathname === "/heating" || url.pathname.startsWith("/history/")
         || url.pathname.startsWith("/viessmann/")) return;
 
     if (request.mode === "navigate") {

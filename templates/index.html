@@ -15,7 +15,7 @@
     <link rel="icon" href="{{ url_for('app_asset', filename='icons/icon-192.png') }}" sizes="192x192">
     <link rel="apple-touch-icon" href="{{ url_for('app_asset', filename='icons/apple-touch-icon.png') }}">
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=36) }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=40) }}">
     <link rel="stylesheet" href="{{ url_for('app_asset', filename='pwa.css') }}">
 </head>
 
@@ -47,9 +47,9 @@
                 <h2 id="live-power-heading">Live power</h2>
                 <p id="power-status" class="supporting-text" role="status">Waiting for readings</p>
             </div>
-            <div id="power-diagram" class="diagram-board" data-live="false" data-car-active="false" data-heat-pump-visible="false">
+            <div id="power-diagram" class="diagram-board" data-live="false" data-car-active="false">
                 <svg id="diagram-flow" class="diagram-flow" viewBox="0 0 760 760" aria-hidden="true" focusable="false">
-                    {% for kind in ('solar', 'grid', 'battery', 'house', 'car', 'heat-pump') %}
+                    {% for kind in ('solar', 'grid', 'battery', 'house', 'car') %}
                     <g class="{{ kind }}-reading">
                         <defs>
                             <path id="track-{{ kind }}-reverse" />
@@ -110,13 +110,6 @@
                     </div>
                 </div>
 
-                <div id="power-heat-pump" class="node node--heat-pump heat-pump-reading" role="group" aria-labelledby="heat-pump-power-label" hidden>
-                    <div class="node-readout">
-                        <div class="node-caption"><i class="fas fa-fire" aria-hidden="true"></i><span id="heat-pump-power-label">Heat pump</span></div>
-                        <div id="p_heat_pump" class="value">— W</div>
-                    </div>
-                </div>
-
                 <div class="hub" aria-hidden="true">
                     <div id="flow-hub" class="hub-outer"><i class="fas fa-bolt"></i></div>
                 </div>
@@ -124,17 +117,21 @@
         </section>
 
         <section class="dashboard-panel devices-panel" aria-labelledby="devices-heading">
-            <div class="section-header"><h2 id="devices-heading">Devices</h2></div>
+            <div class="section-header">
+                <h2 id="devices-heading">Devices</h2>
+                <a id="heating-history-link" class="dashboard-link" href="{{ url_for('heating') }}">Heating history</a>
+            </div>
             <p id="devices-empty" class="supporting-text">Waiting for readings</p>
             <div class="device-list">
                 <article id="viessmann-card" class="device" aria-label="Heat pump" hidden>
                     <div class="device-heading">
                         <h3><i class="fas fa-droplet" aria-hidden="true"></i>Hot water</h3>
-                        <strong id="viessmann-water" class="device-primary" hidden></strong>
+                        <strong id="viessmann-water" class="device-primary" title="Actual temperature / normal target" hidden></strong>
                     </div>
                     <p class="device-summary supporting-text">
                         <span id="viessmann-water-stale" hidden>Last reading</span>
                         <span id="viessmann-activity" class="viessmann-activity" data-state="unknown" role="status">Activity unavailable</span>
+                        <span id="viessmann-window" title="Scheduled window; the heat pump may not start at this time." hidden></span>
                         <span id="viessmann-status" class="viessmann-status" role="status"></span>
                         <a id="viessmann-connect" class="viessmann-connect" href="/viessmann/connect" hidden>Connect Viessmann</a>
                     </p>
@@ -152,10 +149,12 @@
                 <article id="polestar-card" class="device" hidden>
                     <div class="device-heading">
                         <h3><i class="fas fa-car-side" aria-hidden="true"></i>Polestar</h3>
-                        <strong id="polestar-card-soc" class="device-primary" hidden></strong>
+                        <strong id="polestar-readout" class="device-primary" hidden>
+                            <span id="polestar-card-soc" title="Battery state of charge" hidden></span>
+                            <span id="polestar-card-range" title="Estimated range" hidden></span>
+                        </strong>
                     </div>
                     <p class="device-summary supporting-text">
-                        <span id="polestar-card-range" hidden></span>
                         <span id="polestar-card-status">Status unavailable</span>
                     </p>
                 </article>
@@ -215,7 +214,7 @@
     </section>
 </main>
 
-<script src="{{ url_for('static', filename='js/dashboard.js', v=36) }}"></script>
+<script src="{{ url_for('static', filename='js/dashboard.js', v=40) }}"></script>
 <script src="{{ url_for('app_asset', filename='pwa.js') }}"></script>
 
 </body>

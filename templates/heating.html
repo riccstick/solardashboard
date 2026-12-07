@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#090d10">
+    <title>Heating history · Solar Dashboard</title>
+    <link rel="icon" href="{{ url_for('app_asset', filename='icons/icon-192.png') }}" sizes="192x192">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=40) }}">
+</head>
+<body>
+<main class="dashboard-layout">
+    <header class="panel-header">
+        <div class="title-group">
+            <h1>Heating history</h1>
+            {% if simulation %}<span class="simulation-badge">Simulation</span>{% endif %}
+        </div>
+        <a class="dashboard-link" href="{{ url_for('index') }}">Back to dashboard</a>
+    </header>
+
+    <section class="dashboard-panel" aria-labelledby="hourly-heating-heading">
+        <div class="section-header">
+            <h2 id="hourly-heating-heading">Hourly activity</h2>
+            <p class="supporting-text">Last 24 clock hours · site time</p>
+        </div>
+        {% if history_unavailable %}
+        <p class="supporting-text">Heating history is temporarily unavailable.</p>
+        {% elif not has_history %}
+        <p class="supporting-text">No readings recorded in the last 24 hours.</p>
+        {% else %}
+        <div class="energy-table-wrap" role="region" aria-labelledby="hourly-heating-heading" tabindex="0">
+            <table class="energy-table heating-table" aria-labelledby="hourly-heating-heading" aria-describedby="heating-history-note">
+                <thead>
+                    <tr>
+                        <th scope="col">Hour</th>
+                        <th scope="col" class="water-activity">Hot water <span class="energy-unit">active / known polls</span></th>
+                        <th scope="col" class="space-activity">Likely house heating <span class="energy-unit">active / known polls</span></th>
+                        <th scope="col" class="solar-reading">Solar produced <span class="energy-unit">kWh</span></th>
+                        <th scope="col" class="grid-reading">Grid export <span class="energy-unit">kWh</span></th>
+                        <th scope="col" class="grid-reading">Grid import <span class="energy-unit">kWh</span></th>
+                        <th scope="col" class="car-reading">Car charged <span class="energy-unit">kWh</span></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for row in hours %}
+                    <tr>
+                        <th scope="row">
+                            <time datetime="{{ row.hour }}">{{ row.label }}</time>
+                            {% if loop.first %}<small class="heating-row-note">In progress</small>{% endif %}
+                            {% if row.same_hour %}<small class="heating-row-match">Same-hour match</small>{% endif %}
+                        </th>
+                        <td{% if row.hot_water_active_samples %} class="water-activity"{% endif %}>
+                            {{ row.hot_water_active_samples ~ ' / ' ~ row.hot_water_samples if row.hot_water_samples else '—' }}
+                        </td>
+                        <td{% if row.space_heating_active_samples %} class="space-activity"{% endif %}>
+                            {{ row.space_heating_active_samples ~ ' / ' ~ row.space_heating_samples if row.space_heating_samples else '—' }}
+                        </td>
+                        {% for field, style in (('solar_kwh', 'solar-reading'), ('exported_kwh', 'grid-reading'),
+                                                ('imported_kwh', 'grid-reading'), ('charged_kwh', 'car-reading')) %}
+                        <td class="{{ style }}">{{ '%.2f' | format(row[field]) if row[field] is not none else '—' }}</td>
+                        {% endfor %}
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <p id="heating-history-note" class="supporting-text heating-note">
+            Same-hour match means hot-water activity, car charging and grid import were recorded in the same hour.
+            It does not confirm they ran at the same moment. Polls are not runtime or heat-pump watts.
+            A dash means no reading was recorded for that field.
+        </p>
+        {% endif %}
+    </section>
+
+    <div class="heating-details">
+        <section class="dashboard-panel" aria-labelledby="export-profile-heading">
+            <div class="section-header"><h2 id="export-profile-heading">Typical export windows</h2></div>
+            {% if surplus %}
+            <dl class="heating-readouts">
+                {% for slot in surplus %}
+                <div>
+                    <dt>{{ slot.hour }} <small>({{ slot.paired_hours }} recorded hours)</small></dt>
+                    <dd>{{ '%.2f' | format(slot.exported_kwh) }} kWh average</dd>
+                </div>
+                {% endfor %}
+            </dl>
+            {% else %}
+            <p class="supporting-text">No recurring export window in the available history yet.</p>
+            {% endif %}
+            <p class="supporting-text heating-note">Uses completed hours from the past week with all 12 meter buckets and at least one heating reading.</p>
+        </section>
+        <section class="dashboard-panel" aria-labelledby="compressor-stats-heading">
+            <div class="section-header"><h2 id="compressor-stats-heading">Compressor counters</h2></div>
+            {% if readings.compressor_hours is number or readings.compressor_starts is number %}
+            <dl class="heating-readouts">
+                {% if readings.compressor_hours is number %}
+                <div><dt>Operating hours</dt><dd>{{ '%.1f' | format(readings.compressor_hours) }} h</dd></div>
+                {% endif %}
+                {% if readings.compressor_starts is number %}
+                <div><dt>Starts</dt><dd>{{ readings.compressor_starts }}</dd></div>
+                {% endif %}
+            </dl>
+            <p class="supporting-text heating-note">{{ 'Totals reported by the heat pump.' if readings.connected else 'Last reported totals · Viessmann unavailable.' }}</p>
+            {% else %}
+            <p class="supporting-text">No compressor counters available from Viessmann.</p>
+            {% endif %}
+        </section>
+    </div>
+</main>
+</body>
+</html>

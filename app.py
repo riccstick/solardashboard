@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 from flask import Flask, jsonify, redirect, render_template, request, send_from_directory, url_for
 
 from site_time import as_utc, hourly_bounds, site_timezone
-from viessmann import DEFAULT_REDIRECT_URI, ViessmannError, ViessmannMonitor
+from viessmann import DEFAULT_REDIRECT_URI, ViessmannError, ViessmannMonitor, next_hot_water_window
 
 load_dotenv()
 
@@ -43,15 +43,18 @@ POLESTAR_VIN = os.environ.get("POLESTAR_VIN")
 VIESSMANN_CLIENT_ID = os.environ.get("VIESSMANN_CLIENT_ID", "")
 VIESSMANN_REDIRECT_URI = os.environ.get("VIESSMANN_REDIRECT_URI") or DEFAULT_REDIRECT_URI
 SITE_TIMEZONE = site_timezone(os.environ.get("SITE_TIMEZONE"))
+WATTPILOT_LEGACY_ZONE = site_timezone(os.environ.get("WATTPILOT_LEGACY_TIMEZONE"))
 ENERGY_SUMMARY_KEYS = ("rolling_24h", "rolling_7d", "rolling_30d")
+SOLAR_BUCKETS_PER_HOUR = 12
 
 
 class EnergyDatabase:
     """Persist daily energy totals and Wattpilot charging sessions in SQLite."""
 
-    def __init__(self, path, *, site_zone=SITE_TIMEZONE):
+    def __init__(self, path, *, site_zone=SITE_TIMEZONE, legacy_wattpilot_zone=WATTPILOT_LEGACY_ZONE):
         self.path = Path(path)
         self.site_zone = site_zone
+        self.legacy_wattpilot_zone = legacy_wattpilot_zone
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
@@ -109,20 +112,50 @@ class EnergyDatabase:
 
     def _migrate_history_timestamps(self, connection):
         connection.execute("BEGIN IMMEDIATE")
-        if connection.execute("PRAGMA user_version").fetchone()[0] != 0:
-            return
-        for table, key in (("energy_intervals", "bucket_start"),
-                           ("viessmann_samples", "sample_at")):
-            rows = connection.execute(f"SELECT {key} FROM {table}").fetchall()
-            updates = []
-            for (stamp,) in rows:
-                # Legacy wall times have no offset. A repeated hour uses the
-                # first occurrence because the original keys cannot separate it.
-                converted = as_utc(datetime.fromisoformat(stamp), self.site_zone).isoformat()
-                if converted != stamp:
-                    updates.append((converted, stamp))
-            connection.executemany(f"UPDATE {table} SET {key} = ? WHERE {key} = ?", updates)
-        connection.execute("PRAGMA user_version = 1")
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version < 1:
+            for table, key in (("energy_intervals", "bucket_start"),
+                               ("viessmann_samples", "sample_at")):
+                rows = connection.execute(f"SELECT {key} FROM {table}").fetchall()
+                updates = []
+                for (stamp,) in rows:
+                    # Legacy wall times have no offset. A repeated hour uses the
+                    # first occurrence because the original keys cannot separate it.
+                    converted = as_utc(datetime.fromisoformat(stamp), self.site_zone).isoformat()
+                    if converted != stamp:
+                        updates.append((converted, stamp))
+                connection.executemany(f"UPDATE {table} SET {key} = ? WHERE {key} = ?", updates)
+        if version < 2:
+            self._migrate_wattpilot_buckets(connection)
+            connection.execute("PRAGMA user_version = 2")
+
+    def _migrate_wattpilot_buckets(self, connection):
+        columns = connection.execute("PRAGMA table_info(wattpilot_energy_intervals)").fetchall()
+        if not any(row["name"] == "ambiguous_wh" for row in columns):
+            connection.execute("""
+                ALTER TABLE wattpilot_energy_intervals ADD COLUMN ambiguous_wh REAL NOT NULL DEFAULT 0
+            """)
+        rows = connection.execute("""
+            SELECT bucket_start, energy_wh, ambiguous_wh FROM wattpilot_energy_intervals
+        """).fetchall()
+        for stamp, energy_wh, ambiguous_wh in rows:
+            moment = datetime.fromisoformat(stamp)
+            converted = as_utc(moment, self.legacy_wattpilot_zone).isoformat()
+            if converted == stamp:
+                continue
+            if moment.tzinfo is None:
+                wall_time = moment.replace(tzinfo=self.legacy_wattpilot_zone)
+                if wall_time.utcoffset() != wall_time.replace(fold=1).utcoffset():
+                    # Keep these Wh in the totals, but do not assign them to a timeline hour.
+                    ambiguous_wh = energy_wh
+            connection.execute("""
+                INSERT INTO wattpilot_energy_intervals (bucket_start, energy_wh, ambiguous_wh)
+                VALUES (?, ?, ?)
+                ON CONFLICT(bucket_start) DO UPDATE SET
+                    energy_wh = energy_wh + excluded.energy_wh,
+                    ambiguous_wh = ambiguous_wh + excluded.ambiguous_wh
+            """, (converted, energy_wh, ambiguous_wh))
+            connection.execute("DELETE FROM wattpilot_energy_intervals WHERE bucket_start = ?", (stamp,))
 
     def load_day(self, day):
         with self.connect() as connection:
@@ -259,6 +292,7 @@ class EnergyDatabase:
             ))
 
     def add_wattpilot_energy(self, energy_wh, now):
+        now = as_utc(now, self.site_zone)
         bucket = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
         with self.connect() as connection:
             connection.execute("""
@@ -269,19 +303,23 @@ class EnergyDatabase:
             """, (bucket.isoformat(), energy_wh))
 
     def wattpilot_energy_summary(self, now=None):
-        now = now or datetime.now()
-        today_start = datetime.combine(now.date(), datetime.min.time()).isoformat()
-        week_start = datetime.combine(
-            now.date() - timedelta(days=6), datetime.min.time()
-        ).isoformat()
+        now = as_utc(now or datetime.now(UTC), self.site_zone)
+        today = now.astimezone(self.site_zone).date()
+
+        def day_start(day):
+            return as_utc(datetime.combine(day, datetime.min.time()), self.site_zone).isoformat()
+
+        today_start = day_start(today)
+        week_start = day_start(today - timedelta(days=6))
+        end = now.isoformat()
         with self.connect() as connection:
             today_wh = connection.execute(
                 "SELECT COALESCE(SUM(energy_wh), 0) FROM wattpilot_energy_intervals "
-                "WHERE bucket_start >= ?", (today_start,)
+                "WHERE bucket_start BETWEEN ? AND ?", (today_start, end)
             ).fetchone()[0]
             week_wh = connection.execute(
                 "SELECT COALESCE(SUM(energy_wh), 0) FROM wattpilot_energy_intervals "
-                "WHERE bucket_start >= ?", (week_start,)
+                "WHERE bucket_start BETWEEN ? AND ?", (week_start, end)
             ).fetchone()[0]
         return {
             "energy_today_kwh": round(float(today_wh) / 1000, 3),
@@ -329,7 +367,7 @@ class EnergyDatabase:
         with self.connect() as connection:
             solar = connection.execute(hours_cte + """
                 SELECT start_at AS hour,
-                       SUM(solar_generated_wh) AS solar_wh,
+                       SUM(solar_generated_wh) AS solar_wh, SUM(imported_wh) AS imported_wh,
                        SUM(exported_wh) AS exported_wh, COUNT(*) AS buckets
                 FROM hours JOIN energy_intervals
                     ON bucket_start >= start_at AND bucket_start < end_at
@@ -342,22 +380,39 @@ class EnergyDatabase:
                        COUNT(compressor_active) AS compressor_samples,
                        SUM(compressor_active) AS compressor_active_samples,
                        COUNT(hot_water_charging) AS hot_water_samples,
-                       SUM(hot_water_charging) AS hot_water_active_samples
+                       SUM(hot_water_charging) AS hot_water_active_samples,
+                       COUNT(CASE WHEN compressor_active = 0 OR
+                             (compressor_active = 1 AND hot_water_charging IS NOT NULL)
+                             THEN 1 END) AS space_heating_samples,
+                       COUNT(CASE WHEN compressor_active = 1 AND hot_water_charging = 0
+                             THEN 1 END) AS space_heating_active_samples
                 FROM hours JOIN viessmann_samples
                     ON sample_at >= start_at AND sample_at < end_at
                 GROUP BY start_at
             """, params).fetchall()
+            charging = connection.execute(hours_cte + """
+                SELECT start_at AS hour, SUM(energy_wh - ambiguous_wh) AS charged_wh
+                FROM hours JOIN wattpilot_energy_intervals
+                    ON bucket_start >= start_at AND bucket_start < end_at
+                WHERE energy_wh > ambiguous_wh
+                GROUP BY start_at
+            """, params).fetchall()
         solar_by_hour = {row["hour"]: row for row in solar}
         heating_by_hour = {row["hour"]: row for row in heating}
+        charging_by_hour = {row["hour"]: row["charged_wh"] for row in charging}
         hours = []
         for hour, _ in bounds:
             key = hour.isoformat()
+            local_hour = hour.astimezone(self.site_zone)
             solar_row = solar_by_hour.get(key)
             heating_row = heating_by_hour.get(key)
+            charged_wh = charging_by_hour.get(key)
             hours.append({
-                "hour": hour.astimezone(self.site_zone).isoformat(),
+                "hour": local_hour.isoformat(),
                 "solar_kwh": round(solar_row["solar_wh"] / 1000, 3) if solar_row else None,
                 "exported_kwh": round(solar_row["exported_wh"] / 1000, 3) if solar_row else None,
+                "imported_kwh": round(solar_row["imported_wh"] / 1000, 3) if solar_row else None,
+                "charged_kwh": round(charged_wh / 1000, 3) if charged_wh is not None else None,
                 "solar_buckets": solar_row["buckets"] if solar_row else 0,
                 "average_power_w": round(heating_row["power_w"], 1)
                 if heating_row and heating_row["power_w"] is not None else None,
@@ -368,15 +423,17 @@ class EnergyDatabase:
                 "hot_water_samples": heating_row["hot_water_samples"] if heating_row else 0,
                 "hot_water_active_samples": (heating_row["hot_water_active_samples"] or 0)
                 if heating_row else 0,
+                "space_heating_samples": heating_row["space_heating_samples"] if heating_row else 0,
+                "space_heating_active_samples": heating_row["space_heating_active_samples"] if heating_row else 0,
             })
         return hours
 
 
-def viessmann_hourly_profile(hours):
+def viessmann_hourly_profile(hours, *, min_solar_buckets=1):
     """Compare readings from the same completed site hours in the past week."""
     profile = []
     paired_hours = [
-        row for row in hours[:-1] if row["solar_buckets"] and (
+        row for row in hours[:-1] if row["solar_buckets"] >= min_solar_buckets and (
             row["power_samples"] or row["compressor_samples"] or row["hot_water_samples"]
         )
     ]
@@ -444,9 +501,9 @@ class WattpilotMonitor:
                     }
                     with self.lock:
                         self.data = snapshot
-                    now = datetime.now()
+                    now = datetime.now(UTC)
                     self._record_energy(snapshot, now)
-                    self.database.record_charging(snapshot, now)
+                    self.database.record_charging(snapshot, now.astimezone().replace(tzinfo=None))
                     await asyncio.sleep(1)
             except Exception as error:
                 with self.lock:
@@ -853,13 +910,18 @@ class SimulationMonitor:
             solar = max(0, 4.0 - abs(hour.hour - 13) * 0.6)
             compressor_active = 8 if hour.hour in (5, 6, 11, 12, 18, 19) else 2
             hot_water_active = 6 if hour.hour in (6, 12) else 0
+            imported = 1.8 if hour.hour == 6 else max(0, 0.8 - solar)
+            charged = 5.2 if hour.hour in (6, 17) else None
             hours.append({
                 "hour": hour.isoformat(), "solar_kwh": round(solar, 2),
                 "exported_kwh": round(max(0, solar - 2.1), 2), "solar_buckets": 12,
+                "imported_kwh": round(imported, 2), "charged_kwh": charged,
                 "average_power_w": round(compressor_active / 12 * 2400),
                 "power_samples": 12,
                 "compressor_samples": 12, "compressor_active_samples": compressor_active,
                 "hot_water_samples": 12, "hot_water_active_samples": hot_water_active,
+                "space_heating_samples": 12,
+                "space_heating_active_samples": max(0, compressor_active - hot_water_active),
             })
         return hours
 
@@ -937,6 +999,14 @@ class SimulationMonitor:
                 "updated_at": datetime.now(UTC).isoformat(),
                 "outside_temp_c": 8.4,
                 "hot_water_temp_c": 47.2,
+                "hot_water_target_c": 50.0,
+                "hot_water_next_window": next_hot_water_window(
+                    {day: [{"start": "12:00", "end": "14:00"}]
+                     for day in ("mon", "tue", "wed", "thu", "fri", "sat", "sun")},
+                    datetime.now(UTC), SITE_TIMEZONE,
+                ),
+                "compressor_starts": 1843,
+                "compressor_hours": 3167.5,
                 "supply_temp_c": 33.1,
                 "room_temp_c": 21.0,
                 "heating_mode": "dhwAndHeating",
@@ -965,6 +1035,7 @@ else:
         VIESSMANN_CLIENT_ID, VIESSMANN_REDIRECT_URI,
         Path(app.instance_path) / "viessmann_tokens.json",
         sample_recorder=database.record_viessmann_sample,
+        site_zone=SITE_TIMEZONE,
     )
     solar_monitor = SolarMonitor(daily_energy)
 
@@ -1084,9 +1155,50 @@ def charging_history():
 
 @app.route("/history/viessmann")
 def viessmann_history():
-    hours = (simulation_monitor.viessmann_hourly_history(count=169) if SIMULATION_MODE
-             else database.viessmann_hourly_history(count=169))
+    hours = heating_hours()
     return jsonify({"hours": hours[-24:], "hourly_profile": viessmann_hourly_profile(hours)})
+
+
+def heating_hours():
+    source = simulation_monitor if SIMULATION_MODE else database
+    return source.viessmann_hourly_history(count=169)
+
+
+@app.route("/heating")
+def heating():
+    history_unavailable = False
+    try:
+        hours = heating_hours()
+    except sqlite3.Error:
+        hours = []
+        history_unavailable = True
+    recent = hours[-24:][::-1]
+    repeated = {}
+    for row in recent:
+        local_hour = datetime.fromisoformat(row["hour"])
+        row["label"] = local_hour.strftime("%a %d %b, %H:%M")
+        repeated[row["label"]] = repeated.get(row["label"], 0) + 1
+        # A match is at hour granularity; it does not prove simultaneous use.
+        row["same_hour"] = bool(row["hot_water_active_samples"]
+                                and (row["charged_kwh"] or 0) > 0
+                                and (row["imported_kwh"] or 0) > 0)
+    for row in recent:
+        if repeated[row["label"]] > 1:
+            row["label"] += f" UTC{row['hour'][19:]}"
+    surplus = sorted(
+        (row for row in viessmann_hourly_profile(hours, min_solar_buckets=SOLAR_BUCKETS_PER_HOUR)
+         if row["paired_hours"] >= 2 and row["exported_kwh"] > 0),
+        key=lambda row: row["exported_kwh"], reverse=True,
+    )[:3]
+    readings = simulation_monitor.snapshot()["viessmann"] if SIMULATION_MODE else viessmann.snapshot()
+    response = app.make_response(render_template(
+        "heating.html", hours=recent, surplus=surplus, readings=readings,
+        simulation=SIMULATION_MODE, history_unavailable=history_unavailable,
+        has_history=any(row["solar_buckets"] or row["compressor_samples"]
+                        or row["hot_water_samples"] or row["charged_kwh"] is not None for row in recent),
+    ))
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 if __name__ == "__main__":
