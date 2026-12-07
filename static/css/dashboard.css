@@ -189,7 +189,8 @@ body {
 .node {
     position: absolute;
     box-sizing: border-box;
-    width: clamp(98px, 23cqw, 150px);
+    /* Keep an 8px horizontal gap to the centered car tile on wider boards. */
+    width: clamp(98px, calc(28cqw - 8px), 180px);
     padding: 8px clamp(8px, 1.5cqw, 12px);
     border: 1px solid color-mix(in srgb, var(--flow-color) 38%, var(--line));
     border-radius: 12px;
@@ -234,6 +235,7 @@ body {
 
 .value {
     color: var(--flow-color);
+    text-align: right;
     font-size: clamp(1rem, 3cqw, 1.35rem);
     font-variant-numeric: tabular-nums;
     font-weight: 500;
@@ -291,12 +293,14 @@ body {
     text-align: end;
     white-space: nowrap;
 }
-#polestar-card-soc:not([hidden]) + #polestar-card-range {
+#polestar-card-range:has(+ #polestar-card-soc:not([hidden])) {
     color: var(--muted);
     font-weight: 500;
 }
-#polestar-card-soc:not([hidden]) + #polestar-card-range:not([hidden])::before {
+#polestar-card-range:not([hidden]) + #polestar-card-soc:not([hidden])::before {
     content: "· ";
+    color: var(--muted);
+    font-weight: 500;
 }
 .device h3 {
     margin: 0;
@@ -305,10 +309,35 @@ body {
 }
 .device h3 i { margin-right: 7px; color: var(--cool); }
 .device-summary { margin-top: 3px; }
-.device-summary > :not([hidden], :empty) ~ :not([hidden], :empty)::before {
+.device-summary > :not([hidden], :empty, .visually-hidden) ~ :not([hidden], :empty, .visually-hidden)::before {
     content: "· ";
     color: var(--muted);
 }
+.device-title-actions {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 5px 8px;
+}
+.visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+.device-button {
+    padding: 3px 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--panel-end);
+    color: var(--cool);
+    font: inherit;
+    font-size: 0.83rem;
+    cursor: pointer;
+}
+.device-button:disabled { color: var(--muted); cursor: default; }
 #viessmann-card h3 i { color: var(--heat); }
 #battery-device-card h3 i,
 #battery-device-soc { color: var(--flow-color); }

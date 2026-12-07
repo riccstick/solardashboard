@@ -15,7 +15,7 @@
     <link rel="icon" href="{{ url_for('app_asset', filename='icons/icon-192.png') }}" sizes="192x192">
     <link rel="apple-touch-icon" href="{{ url_for('app_asset', filename='icons/apple-touch-icon.png') }}">
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=40) }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=51) }}">
     <link rel="stylesheet" href="{{ url_for('app_asset', filename='pwa.css') }}">
 </head>
 
@@ -148,14 +148,20 @@
                 </article>
                 <article id="polestar-card" class="device" hidden>
                     <div class="device-heading">
-                        <h3><i class="fas fa-car-side" aria-hidden="true"></i>Polestar</h3>
+                        <div class="device-title-actions">
+                            <h3><i class="fas fa-car-side" aria-hidden="true"></i>Polestar</h3>
+                            <button id="polestar-preheat-button" class="device-button" type="button"
+                                    aria-keyshortcuts="H" title="Keyboard shortcut: H" disabled hidden>Preheat</button>
+                        </div>
                         <strong id="polestar-readout" class="device-primary" hidden>
-                            <span id="polestar-card-soc" title="Battery state of charge" hidden></span>
                             <span id="polestar-card-range" title="Estimated range" hidden></span>
+                            <span id="polestar-card-soc" title="Battery state of charge" hidden></span>
                         </strong>
                     </div>
                     <p class="device-summary supporting-text">
                         <span id="polestar-card-status">Status unavailable</span>
+                        <span id="polestar-preheat-status" role="status"></span>
+                        <span id="polestar-preheat-announcement" class="visually-hidden" role="status"></span>
                     </p>
                 </article>
                 <article id="wattpilot-energy-card" class="device" hidden>
@@ -214,7 +220,7 @@
     </section>
 </main>
 
-<script src="{{ url_for('static', filename='js/dashboard.js', v=40) }}"></script>
+<script src="{{ url_for('static', filename='js/dashboard.js', v=51) }}"></script>
 <script src="{{ url_for('app_asset', filename='pwa.js') }}"></script>
 
 </body>

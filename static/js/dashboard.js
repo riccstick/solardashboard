@@ -1,4 +1,11 @@
 const MIN_ACTIVE_POWER_W = 15;
+const PREHEAT_DELAY_MS = 5000;
+const PREHEAT_MAX_LAG_MS = 1000;
+const PREHEAT_ACTIVE_MESSAGES = {
+    starting: "Preheat starting…",
+    running: "Preheat running",
+    unconfirmed: "Preheat unconfirmed · check the Polestar app",
+};
 const FLOW_KINDS = ["solar", "grid", "battery", "house", "car"];
 let hasFlowLayout = false;
 
@@ -9,6 +16,12 @@ let hasPowerReadings = false;
 let hasEnergyTotals = false;
 let nextDataPoll = 0;
 let lastHandledDataPoll = 0;
+let preheatReady = false;
+let preheatInFlight = false;
+let preheatCountdown = null;
+let preheatState = null;
+let preheatStatusLive = false;
+let preheatDataCutoff = 0;
 
 function setText(id, value) {
     const element = document.getElementById(id);
@@ -63,7 +76,7 @@ function renderEnergyTotals(data) {
     setEnergyStatus(data.history_stale || data.stale);
 }
 
-function updateCar(wattpilot, polestar) {
+function updateWattpilot(wattpilot) {
     const wattpilotConfigured = Boolean(wattpilot?.configured);
     const wattpilotConnected = wattpilotConfigured && wattpilot.connected;
     const wattpilotPower = numberFromPower(wattpilot?.power_w);
@@ -77,7 +90,10 @@ function updateCar(wattpilot, polestar) {
         setText("wattpilot-energy-today", formatEnergy(wattpilot.energy_today_kwh));
         setText("wattpilot-energy-7d", formatEnergy(wattpilot.energy_7d_kwh));
     }
+    return charging ? wattpilotPower : 0;
+}
 
+function updatePolestar(polestar, poll) {
     const polestarConfigured = Boolean(polestar?.configured);
     document.getElementById("polestar-card").hidden = !polestarConfigured;
     if (polestarConfigured) {
@@ -97,7 +113,125 @@ function updateCar(wattpilot, polestar) {
         }
         setText("polestar-card-status", status);
     }
-    return charging ? wattpilotPower : 0;
+    updatePreheatControl(polestar, poll);
+}
+
+function updatePreheatControl(polestar, poll) {
+    const allowed = Boolean(polestar?.configured && polestar.preheat_allowed);
+    preheatReady = allowed && !polestar.verification_required;
+    document.getElementById("polestar-preheat-button").hidden = !allowed;
+    if (polestar && poll > preheatDataCutoff) updatePreheatState(polestar.preheat_state);
+    if (!preheatReady && preheatCountdown) cancelPolestarPreheat();
+    else renderPreheatButton();
+}
+
+function preheatBusy() {
+    return Object.hasOwn(PREHEAT_ACTIVE_MESSAGES, preheatState);
+}
+
+function updatePreheatState(state) {
+    if (state === preheatState) return;
+    preheatState = state;
+    if (preheatBusy()) cancelPolestarPreheat();
+    if (preheatBusy() || (!preheatInFlight && !preheatCountdown)) {
+        const message = preheatBusy() ? PREHEAT_ACTIVE_MESSAGES[state]
+            : state === "unknown" ? "Preheat status unavailable" : "";
+        if (message || preheatStatusLive) setText("polestar-preheat-status", message);
+        preheatStatusLive = Boolean(message);
+    }
+}
+
+function renderPreheatButton() {
+    const id = "polestar-preheat-button";
+    const button = document.getElementById(id);
+    setText(id, preheatCountdown ? `Cancel · ${preheatCountdown.seconds}s` : "Preheat");
+    button.disabled = !preheatReady || preheatInFlight || preheatBusy();
+    button.setAttribute("aria-keyshortcuts", preheatCountdown ? "Escape" : "H");
+    button.title = preheatCountdown ? "Keyboard shortcut: Esc" : "Keyboard shortcut: H";
+}
+
+function cancelPolestarPreheat() {
+    if (!preheatCountdown) return false;
+    window.clearTimeout(preheatCountdown.timer);
+    preheatCountdown = null;
+    renderPreheatButton();
+    setText("polestar-preheat-announcement", "");
+    return true;
+}
+
+function queuePolestarPreheat() {
+    if (!preheatReady || preheatInFlight || preheatBusy() || preheatCountdown || document.hidden) return false;
+    const countdown = {
+        deadline: performance.now() + PREHEAT_DELAY_MS,
+        expiresAt: Date.now() + PREHEAT_DELAY_MS + PREHEAT_MAX_LAG_MS,
+        timer: null,
+    };
+    preheatCountdown = countdown;
+    preheatStatusLive = false;
+    setText("polestar-preheat-status", "");
+    setText("polestar-preheat-announcement", "Preheat in five seconds. Press Esc to cancel.");
+
+    function tick() {
+        if (preheatCountdown !== countdown) return;
+        const remaining = countdown.deadline - performance.now();
+        if (document.hidden || Date.now() > countdown.expiresAt || remaining < -PREHEAT_MAX_LAG_MS) {
+            cancelPolestarPreheat();
+            return;
+        }
+        if (remaining <= 0) {
+            preheatCountdown = null;
+            return requestPolestarPreheat();
+        }
+        countdown.seconds = Math.ceil(remaining / 1000);
+        renderPreheatButton();
+        countdown.timer = window.setTimeout(tick, remaining - (countdown.seconds - 1) * 1000);
+    }
+
+    tick();
+    return true;
+}
+
+function handlePreheatShortcut(event) {
+    if (event.defaultPrevented || event.repeat || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.target?.isContentEditable
+        || event.target?.closest?.("input, textarea, select, [role='textbox'], [role='combobox']")) return;
+
+    if (event.key === "Escape" && !event.shiftKey && cancelPolestarPreheat()) event.preventDefault();
+    else if (/^h$/i.test(event.key) && queuePolestarPreheat()) event.preventDefault();
+}
+
+function cancelPreheatIfHidden() {
+    if (document.hidden) cancelPolestarPreheat();
+}
+
+function togglePolestarPreheat() {
+    if (!cancelPolestarPreheat()) queuePolestarPreheat();
+}
+
+async function requestPolestarPreheat() {
+    const status = "polestar-preheat-status";
+    setText("polestar-preheat-announcement", "");
+    preheatInFlight = true;
+    renderPreheatButton();
+    setText(status, "Requesting preheat…");
+    try {
+        const response = await fetch("/polestar/preheat", {
+            method: "POST", cache: "no-store", mode: "same-origin", redirect: "error",
+        });
+        const result = await response.json();
+        if (typeof result.message !== "string" || !result.message) throw new Error("Missing preheat status");
+        if (Object.hasOwn(result, "preheat_state")) {
+            // An older /data response must not re-enable a newly started run.
+            preheatDataCutoff = nextDataPoll;
+            updatePreheatState(result.preheat_state);
+        }
+        if (!preheatBusy()) setText(status, result.message);
+    } catch {
+        if (!preheatBusy()) setText(status, "Preheat not confirmed. Check the Polestar app before retrying.");
+    } finally {
+        preheatInFlight = false;
+        renderPreheatButton();
+    }
 }
 
 function heatPumpActivity(viessmann) {
@@ -166,11 +300,13 @@ function updateDeviceNotice(message) {
     if (!anyDevice) setText("devices-empty", message);
 }
 
-function markCarReadingsStale() {
+function markCarReadingsStale({ keepPolestar = false } = {}) {
+    if (!keepPolestar) updatePreheatControl(null);
     for (const [card, status] of [
         ["wattpilot-energy-card", "wattpilot-status"],
         ["polestar-card", "polestar-card-status"],
     ]) {
+        if (keepPolestar && card === "polestar-card") continue;
         if (!document.getElementById(card).hidden) {
             setText(status, "Last readings · live status unavailable");
         }
@@ -336,14 +472,16 @@ async function updateData() {
             setEnergyStatus(true);
             setText("power-status", hasPowerReadings
                 ? "Inverter unavailable · showing last readings" : "Inverter unavailable");
-            markCarReadingsStale();
+            markCarReadingsStale({ keepPolestar: Boolean(data.polestar) });
+            if (data.polestar) updatePolestar(data.polestar, poll);
             updateDeviceNotice("Device readings unavailable");
             return;
         }
 
         document.getElementById("simulation-badge").hidden = !data.simulation;
         setText("simulation-badge", data.simulation_scenario || "Simulation");
-        const carPower = updateCar(data.wattpilot, data.polestar);
+        updatePolestar(data.polestar, poll);
+        const carPower = updateWattpilot(data.wattpilot);
         if (!data.stale || !hasPowerReadings) {
             // Fronius may be stale while device telemetry is still arriving.
             updatePowerReadings(data, data.stale ? null : carPower);
@@ -377,6 +515,10 @@ async function updateData() {
 }
 
 window.addEventListener("DOMContentLoaded", () => {
+    document.getElementById("polestar-preheat-button").addEventListener("click", togglePolestarPreheat);
+    document.addEventListener("keydown", handlePreheatShortcut);
+    document.addEventListener("visibilitychange", cancelPreheatIfHidden);
+    window.addEventListener("pagehide", () => cancelPolestarPreheat());
     const observer = new ResizeObserver(layoutFlowDiagram);
     for (const id of ["power-diagram", "flow-hub", ...FLOW_KINDS.map((kind) => `power-${kind}`)]) {
         observer.observe(document.getElementById(id), { box: "border-box" });

@@ -41,6 +41,7 @@ DATABASE_PATH=instance/solar_dashboard.db
 POLESTAR_EMAIL=your-polestar-id-email
 POLESTAR_PASSWORD=your-polestar-id-password
 POLESTAR_VIN=your-vehicle-identification-number
+POLESTAR_PREHEAT_ENABLED=true
 VIESSMANN_CLIENT_ID=your-viessmann-developer-client-id
 VIESSMANN_REDIRECT_URI=http://localhost:8000/viessmann/callback
 SIMULATION_MODE=false
@@ -82,12 +83,32 @@ The longer ranges include today in the configured site time zone.
 
 Polestar settings are optional. When configured, the dashboard fetches the
 vehicle battery level and estimated range every ten minutes through the
-`unofficial-polestar-api` package. It uses read-only, short-lived cloud polls;
+`unofficial-polestar-api` package. Battery polling is read-only and short-lived;
 `POLESTAR_VIN` is optional when the account contains only one vehicle.
 If the dashboard asks for verification, sign in at polestar.com with the same
 Polestar ID and complete the prompt. Login retries slow to once an hour until
 the dashboard reconnects. Restart the dashboard after verification to retry
 sooner.
+
+**Preheat** needs no separate password. Start the dashboard with
+`uv run python app.py` and `HOST=127.0.0.1`. Open it through `localhost` or
+`127.0.0.1`, directly or through the SSH tunnel below. Set
+`POLESTAR_PREHEAT_ENABLED=false` to turn the feature off.
+
+**Preheat** or **H** starts a five-second countdown. Click
+**Cancel** or press **Esc** to cancel before the command is sent. Leaving
+the tab cancels the countdown. The button stays disabled while preheat starts
+or runs. The dashboard checks parking climate status about every 30 seconds
+during a run and clears the message when the car reports idle. If a command's
+reply is lost, the dashboard checks status without sending it again. Repeated
+climate readings do not extend the 32-minute tracking window. If status stays
+stale, check the Polestar app. The current client does not expose measured cabin
+temperature. The car manages the run; the dashboard does not schedule, extend,
+or retry it. Simulation and direct LAN access cannot send commands. Do not
+reverse-proxy the passwordless dashboard. A proxy that hides its forwarding
+information can appear to be a local client.
+If the account has several cars, set `POLESTAR_VIN` to select one.
+If a start is not confirmed, check the Polestar app before retrying.
 
 ### Viessmann heating
 

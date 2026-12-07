@@ -54,7 +54,7 @@ function dashboard() {
         nodes.get(`power-${kind}`).getBoundingClientRect = () => {
             const compactTop = boardWidth <= 380 && board.dataset.carActive === "true"
                 && (kind === "solar" || kind === "house");
-            return box(x, compactTop ? 0.35 : y, clamp(98, boardWidth * 0.23, 150), tileHeights[kind]);
+            return box(x, compactTop ? 0.35 : y, clamp(98, boardWidth * 0.28 - 8, 180), tileHeights[kind]);
         };
     }
     const energyCells = new Map();
@@ -69,8 +69,23 @@ function dashboard() {
         }
     }
     const requests = [];
+    const timers = new Map();
+    let clock = 0;
+    let wallOffset = 0;
+    const wallStart = Date.now();
+    let nextTimer = 0;
     const context = {
-        window: { addEventListener() {} },
+        window: {
+            addEventListener() {},
+            setTimeout(run, delay) {
+                const id = ++nextTimer;
+                timers.set(id, { at: clock + delay, run });
+                return id;
+            },
+            clearTimeout(id) { timers.delete(id); },
+        },
+        performance: { now: () => clock },
+        Date: class extends Date { static now() { return wallStart + clock + wallOffset; } },
         document: {
             getElementById: (id) => nodes.get(id),
             querySelectorAll: (selector) => {
@@ -79,7 +94,7 @@ function dashboard() {
             },
         },
         console: { error() {} },
-        fetch: () => new Promise((resolve, reject) => requests.push({ resolve, reject })),
+        fetch: (url, options) => new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })),
     };
     runInNewContext(script, context);
     const replyData = (index, data) => requests[index].resolve({
@@ -97,6 +112,34 @@ function dashboard() {
             context.layoutFlowDiagram();
         },
         updateHeatPump: context.updateViessmann,
+        preheat: context.queuePolestarPreheat,
+        clickPreheat: context.togglePolestarPreheat,
+        setHidden(hidden) {
+            context.document.hidden = hidden;
+            context.cancelPreheatIfHidden();
+        },
+        jumpWallTime(ms) { wallOffset += ms; },
+        pressKey(key, event = {}) {
+            let prevented = false;
+            context.handlePreheatShortcut({
+                key, ...event, preventDefault() { prevented = true; },
+            });
+            return prevented;
+        },
+        advanceTime(ms) {
+            const end = clock + ms;
+            let pending;
+            while (timers.size) {
+                const [id, timer] = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+                if (timer.at > end) break;
+                clock = timer.at;
+                timers.delete(id);
+                pending = timer.run() ?? pending;
+            }
+            clock = end;
+            return pending;
+        },
+        requests,
         node: (id) => nodes.get(id),
         energy: (period, field) => energyCells.get(`${period}:${field}`).textContent,
         reject: (index) => requests[index].reject(new Error("Network unavailable")),
@@ -380,6 +423,252 @@ test("Polestar charge and range share the readout without hiding a range-only re
     assert.equal(charge.hidden, true);
     assert.equal(range.hidden, false);
     assert.equal(range.textContent, "0 km");
+});
+
+test("Polestar preheat sends once, then stays disabled until the car reports idle", async () => {
+    const ui = dashboard();
+    const button = ui.node("polestar-preheat-button");
+    const status = ui.node("polestar-preheat-status");
+    const readings = { configured: true, connected: true, preheat_state: "idle" };
+    const remote = ui.poll();
+    ui.replyData(0, { polestar: readings });
+    await remote;
+    assert.equal(button.hidden, true);
+    ui.preheat();
+    ui.advanceTime(5000);
+    assert.equal(ui.requests.length, 1);
+
+    const local = ui.poll();
+    ui.replyData(1, { polestar: { ...readings, preheat_allowed: true } });
+    await local;
+    assert.equal(button.hidden, false);
+    assert.equal(button.disabled, false);
+    ui.clickPreheat();
+    assert.equal(button.disabled, false);
+    assert.equal(button.textContent, "Cancel · 5s");
+    ui.preheat();
+    ui.advanceTime(4999);
+    assert.equal(button.textContent, "Cancel · 1s");
+    assert.equal(ui.requests.length, 2);
+
+    const sending = ui.advanceTime(1);
+    assert.equal(ui.requests[2].url, "/polestar/preheat");
+    assert.equal(ui.requests[2].options.method, "POST");
+    assert.equal(ui.requests[2].options.headers, undefined);
+    assert.equal(button.disabled, true);
+    assert.equal(button.textContent, "Preheat");
+    ui.preheat();
+    assert.equal(ui.requests.length, 3);
+    const delayedIdle = ui.poll();
+    ui.replyData(2, { message: "Preheat requested.", preheat_state: "starting" });
+    await sending;
+    assert.equal(status.textContent, "Preheat starting…");
+    assert.equal(button.disabled, true);
+
+    ui.replyData(3, { polestar: { ...readings, preheat_allowed: true } });
+    await delayedIdle;
+    assert.equal(button.disabled, true);
+
+    for (const [index, state, message] of [
+        [4, "running", "Preheat running"],
+        [5, "unconfirmed", "Preheat unconfirmed · check the Polestar app"],
+    ]) {
+        const poll = ui.poll();
+        ui.replyData(index, { polestar: { ...readings, preheat_allowed: true, preheat_state: state } });
+        await poll;
+        assert.equal(button.disabled, true);
+        assert.equal(status.textContent, message);
+        assert.equal(ui.pressKey("H"), false);
+    }
+
+    const finished = ui.poll();
+    ui.replyData(6, { polestar: { ...readings, preheat_allowed: true } });
+    await finished;
+    assert.equal(status.textContent, "");
+    assert.equal(button.textContent, "Preheat");
+    assert.equal(button.disabled, false);
+});
+
+test("Parking climate started elsewhere cancels a queued preheat", async () => {
+    const ui = dashboard();
+    const polestar = { configured: true, connected: true, preheat_allowed: true, preheat_state: "idle" };
+    const local = ui.poll();
+    ui.replyData(0, { polestar });
+    await local;
+    ui.clickPreheat();
+
+    const active = ui.poll();
+    ui.replyData(1, { error: "Fronius unavailable", polestar: { ...polestar, preheat_state: "running" } });
+    await active;
+    ui.advanceTime(5000);
+    assert.equal(ui.requests.length, 2);
+    assert.equal(ui.node("polestar-preheat-button").disabled, true);
+    assert.equal(ui.node("polestar-preheat-announcement").textContent, "");
+    assert.equal(ui.node("polestar-preheat-status").textContent, "Preheat running");
+});
+
+test("A lost preheat acknowledgment keeps the button and shortcut locked", async () => {
+    const ui = dashboard();
+    const button = ui.node("polestar-preheat-button");
+    const polestar = { configured: true, connected: true, preheat_allowed: true, preheat_state: "idle" };
+    const local = ui.poll();
+    ui.replyData(0, { polestar });
+    await local;
+    ui.clickPreheat();
+    const sending = ui.advanceTime(5000);
+    ui.requests[1].resolve({
+        ok: false, status: 504, json: async () => ({
+            message: "Preheat not confirmed. Check the Polestar app before retrying.", preheat_state: "unconfirmed",
+        }),
+    });
+    await sending;
+    assert.equal(button.disabled, true);
+    assert.equal(ui.pressKey("H"), false);
+    assert.match(ui.node("polestar-preheat-status").textContent, /Preheat unconfirmed/);
+
+    const finished = ui.poll();
+    ui.replyData(2, { polestar });
+    await finished;
+    assert.equal(button.disabled, false);
+    assert.equal(ui.node("polestar-preheat-status").textContent, "");
+});
+
+test("cancel or required verification stops preheat without a cancellation message", async () => {
+    const ui = dashboard();
+    const polestar = { configured: true, connected: true, preheat_allowed: true };
+    const local = ui.poll();
+    ui.replyData(0, { polestar });
+    await local;
+
+    ui.clickPreheat();
+    ui.advanceTime(4999);
+    ui.clickPreheat();
+    ui.advanceTime(10000);
+    assert.equal(ui.requests.length, 1);
+    assert.equal(ui.node("polestar-preheat-status").textContent, "");
+    assert.equal(ui.node("polestar-preheat-button").disabled, false);
+    assert.equal(ui.node("polestar-preheat-button").textContent, "Preheat");
+
+    ui.preheat();
+    const verification = ui.poll();
+    ui.replyData(1, { polestar: { ...polestar, connected: false, verification_required: true } });
+    await verification;
+    ui.advanceTime(10000);
+    assert.equal(ui.requests.length, 2);
+    assert.equal(ui.node("polestar-preheat-status").textContent, "");
+    assert.equal(ui.node("polestar-preheat-button").disabled, true);
+});
+
+test("H uses the five-second preheat countdown and Esc cancels it", async () => {
+    const ui = dashboard();
+    const polestar = { configured: true, connected: true };
+    const remote = ui.poll();
+    ui.replyData(0, { polestar });
+    await remote;
+    assert.equal(ui.pressKey("h"), false);
+    ui.advanceTime(5000);
+    assert.equal(ui.requests.length, 1);
+
+    const local = ui.poll();
+    ui.replyData(1, { polestar: { ...polestar, preheat_allowed: true } });
+    await local;
+    for (const event of [
+        { repeat: true }, { ctrlKey: true }, { altKey: true }, { metaKey: true }, { isComposing: true },
+        { defaultPrevented: true }, { target: { isContentEditable: true } },
+        { target: { closest: (selector) => selector.includes("input") ? {} : null } },
+    ]) {
+        assert.equal(ui.pressKey("h", event), false);
+    }
+    ui.advanceTime(5000);
+    assert.equal(ui.requests.length, 2);
+
+    assert.equal(ui.pressKey("H"), true);
+    assert.equal(ui.node("polestar-preheat-button").textContent, "Cancel · 5s");
+    const announcement = ui.node("polestar-preheat-announcement");
+    assert.equal(announcement.textContent, "Preheat in five seconds. Press Esc to cancel.");
+    ui.advanceTime(4999);
+    assert.equal(ui.requests.length, 2);
+    assert.equal(ui.pressKey("Escape"), true);
+    assert.equal(announcement.textContent, "");
+    assert.equal(ui.node("polestar-preheat-status").textContent, "");
+    ui.advanceTime(5000);
+    assert.equal(ui.requests.length, 2);
+    assert.equal(ui.pressKey("Escape"), false);
+
+    assert.equal(ui.pressKey("h"), true);
+    const sending = ui.advanceTime(5000);
+    assert.equal(announcement.textContent, "");
+    assert.equal(ui.requests[2].url, "/polestar/preheat");
+    assert.equal(ui.requests[2].options.method, "POST");
+    ui.replyData(2, { message: "Cabin preheating started." });
+    await sending;
+    assert.equal(ui.node("polestar-preheat-status").textContent, "Cabin preheating started.");
+});
+
+test("Fronius outage polls preserve a countdown when Polestar is available", async () => {
+    const ui = dashboard();
+    const readings = { error: "Fronius unavailable", polestar: { configured: true, connected: true, preheat_allowed: true } };
+    const first = ui.poll();
+    ui.replyData(0, readings);
+    await first;
+    ui.preheat();
+
+    ui.advanceTime(2000);
+    const second = ui.poll();
+    ui.replyData(1, readings);
+    await second;
+    assert.equal(ui.node("polestar-preheat-button").textContent, "Cancel · 3s");
+    const sending = ui.advanceTime(3000);
+    assert.equal(ui.requests[2].url, "/polestar/preheat");
+    ui.replyData(2, { message: "Cabin preheating started." });
+    await sending;
+});
+
+test("battery poll failures do not disable Preheat or cancel its countdown", async () => {
+    const ui = dashboard();
+    const polestar = {
+        configured: true, connected: false, preheat_allowed: true, error: "Polestar battery poll timed out.",
+    };
+    const first = ui.poll();
+    ui.replyData(0, { polestar });
+    await first;
+    const button = ui.node("polestar-preheat-button");
+    assert.equal(button.disabled, false);
+    assert.equal(ui.node("polestar-card-status").textContent, "Polestar data unavailable");
+    ui.clickPreheat();
+
+    ui.advanceTime(2000);
+    const second = ui.poll();
+    ui.replyData(1, { polestar });
+    await second;
+    assert.equal(button.textContent, "Cancel · 3s");
+
+    const sending = ui.advanceTime(3000);
+    assert.equal(ui.requests[2].url, "/polestar/preheat");
+    ui.replyData(2, { message: "Preheat requested. Check the Polestar app for confirmation." });
+    await sending;
+    assert.equal(button.textContent, "Preheat");
+});
+
+test("a hidden dashboard or a late countdown never sends preheat", async () => {
+    const ui = dashboard();
+    const first = ui.poll();
+    ui.replyData(0, { polestar: { configured: true, connected: true, preheat_allowed: true } });
+    await first;
+    ui.preheat();
+    ui.advanceTime(2000);
+    ui.setHidden(true);
+    ui.setHidden(false);
+    ui.advanceTime(5000);
+    assert.equal(ui.requests.length, 1);
+    assert.equal(ui.node("polestar-preheat-button").textContent, "Preheat");
+
+    ui.preheat();
+    ui.jumpWallTime(300000);
+    ui.advanceTime(5000);
+    assert.equal(ui.requests.length, 1);
+    assert.equal(ui.node("polestar-preheat-status").textContent, "");
+    assert.equal(ui.node("polestar-preheat-button").textContent, "Preheat");
 });
 
 test("the Home battery card shows available readings and marks cached values", async () => {
@@ -692,6 +981,27 @@ test("the top charging tile shifts the solar and house tracks only on narrow boa
     ui.replyData(2, { p_load_w: -800 });
     await stopped;
     assert.deepEqual(spokes(), idleSpokes);
+});
+
+test("wider power tiles leave room for the center car tile and all five tracks", async () => {
+    const ui = dashboard();
+    const charging = ui.poll();
+    ui.replyData(0, {
+        p_load_w: -4300,
+        wattpilot: { configured: true, connected: true, status: "Charging", power_w: 3500 },
+    });
+    await charging;
+
+    for (const [width, height] of [[381, 270], [560, 330], [760, 330]]) {
+        ui.resize(width, height);
+        const bounds = (kind) => ui.node(`power-${kind}`).getBoundingClientRect();
+        const [solar, car, house] = ["solar", "car", "house"].map(bounds);
+        assert.ok(car.left - (solar.left + solar.width) >= 7.999);
+        assert.ok(house.left - (car.left + car.width) >= 7.999);
+        for (const kind of ["solar", "house", "grid", "battery", "car"]) {
+            assert.ok(ui.node(`track-${kind}`).getAttribute("d"));
+        }
+    }
 });
 
 test("flow clears the battery tile when its label makes it taller on a narrow board", async () => {

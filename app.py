@@ -6,11 +6,13 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 from dotenv import load_dotenv
 from flask import Flask, jsonify, redirect, render_template, request, send_from_directory, url_for
 
+from polestar_preheat import start_climate_once
 from site_time import as_utc, hourly_bounds, site_timezone
 from viessmann import DEFAULT_REDIRECT_URI, ViessmannError, ViessmannMonitor, next_hot_water_window
 
@@ -40,6 +42,10 @@ WATTPILOT_PASSWORD = os.environ.get("WATTPILOT_PASSWORD")
 POLESTAR_EMAIL = os.environ.get("POLESTAR_EMAIL")
 POLESTAR_PASSWORD = os.environ.get("POLESTAR_PASSWORD")
 POLESTAR_VIN = os.environ.get("POLESTAR_VIN")
+POLESTAR_PREHEAT_ENABLED = (os.environ.get("POLESTAR_PREHEAT_ENABLED", "").strip().lower() or "true") in {
+    "1", "true", "yes", "on",
+}
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 VIESSMANN_CLIENT_ID = os.environ.get("VIESSMANN_CLIENT_ID", "")
 VIESSMANN_REDIRECT_URI = os.environ.get("VIESSMANN_REDIRECT_URI") or DEFAULT_REDIRECT_URI
 SITE_TIMEZONE = site_timezone(os.environ.get("SITE_TIMEZONE"))
@@ -538,16 +544,35 @@ class WattpilotMonitor:
 
 
 class PolestarMonitor:
-    """Poll read-only Polestar 2 battery telemetry from the Polestar cloud."""
+    """Poll Polestar battery and parking climate; handle explicit preheat requests."""
 
     MFA_RETRY_INTERVAL = 3600
+    POLL_TIMEOUT_SECONDS = 30
+    CLIMATE_READ_TIMEOUT_SECONDS = 8
+    PREHEAT_POLL_INTERVAL = 30
+    PREHEAT_STATUS_GRACE_SECONDS = 90
+    # Allow for a 30-minute parking climate run plus reporting delay.
+    PREHEAT_STATUS_EXPIRY_SECONDS = 32 * 60
+    PREHEAT_TIMEOUT_SECONDS = 30
+    PREHEAT_COOLDOWN_SECONDS = 60
+    PREHEAT_BUSY_STATES = {"starting", "running", "unconfirmed"}
 
     def __init__(self, email, password, vin=None, interval=600):
+        from polestar_api.auth import MemoryTokenStore
+
         self.email = email
         self.password = password
-        self.vin = vin
+        self.vin = vin.strip().upper() if vin else None
         self.interval = interval
         self.lock = threading.Lock()
+        self.cloud_lock = threading.Lock()
+        self.token_store = MemoryTokenStore()
+        self._poll_wakeup = None
+        self.preheat_retry_at = 0.0
+        self.preheat_state = None
+        self.preheat_start_until = 0.0
+        self.preheat_started_at = None
+        self.preheat_updated_at = 0.0
         self.data = {"configured": bool(email and password), "connected": False}
         if self.data["configured"]:
             threading.Thread(target=self._run, name="polestar-monitor", daemon=True).start()
@@ -556,33 +581,18 @@ class PolestarMonitor:
         asyncio.run(self._poll_loop())
 
     async def _poll_loop(self):
-        from polestar_api import PolestarApi
         from polestar_api.exceptions import MfaRequiredError
 
+        self._poll_wakeup = (asyncio.get_running_loop(), asyncio.Event())
         while True:
+            if not self.cloud_lock.acquire(blocking=False):
+                await asyncio.sleep(5)
+                continue
             try:
-                # Short-lived polling avoids the long-running streams used by
-                # the full Home Assistant integration.
-                async with PolestarApi(email=self.email, password=self.password) as api:
-                    vehicles = await api.get_vehicles()
-                    car = next(
-                        (vehicle for vehicle in vehicles if self.vin and vehicle.vin == self.vin),
-                        vehicles[0] if vehicles else None,
-                    )
-                    if car is None:
-                        raise RuntimeError("No Polestar vehicle found for this account")
-                    battery = await car.get_battery()
-                    snapshot = {
-                        "configured": True,
-                        "connected": True,
-                        "soc": self._number(battery, "charge_level", "battery_charge_level_percentage"),
-                        "range_km": self._number(battery, "range_km", "estimated_distance_to_empty_km"),
-                        "charging_status": self._text(battery, "charging_status", "status"),
-                        "updated_at": datetime.now().isoformat(),
-                        "vin_suffix": str(getattr(car, "vin", self.vin or ""))[-4:],
-                    }
-                    with self.lock:
-                        self.data = snapshot
+                async with asyncio.timeout(self.POLL_TIMEOUT_SECONDS):
+                    snapshot = await self._poll_vehicle()
+                with self.lock:
+                    self.data = snapshot
             except MfaRequiredError:
                 with self.lock:
                     self.data.pop("error", None)
@@ -590,14 +600,198 @@ class PolestarMonitor:
             except Exception as error:
                 with self.lock:
                     previous = dict(self.data)
-                    previous.update({"configured": True, "connected": False, "error": str(error)})
+                    message = "Polestar battery poll timed out." if isinstance(error, TimeoutError) else str(error)
+                    previous.update({"configured": True, "connected": False, "error": message})
                     self.data = previous
+            finally:
+                self.cloud_lock.release()
+            snapshot = self.snapshot()
+            retry_interval = self.interval
+            if snapshot.get("verification_required"):
+                retry_interval = max(self.interval, self.MFA_RETRY_INTERVAL)
+            elif snapshot["preheat_state"] in self.PREHEAT_BUSY_STATES:
+                retry_interval = min(self.interval, self.PREHEAT_POLL_INTERVAL)
+            await self._wait_for_poll(retry_interval)
+
+    async def _wait_for_poll(self, delay):
+        _, wake = self._poll_wakeup
+        try:
+            async with asyncio.timeout(delay):
+                await wake.wait()
+        except TimeoutError:
+            pass
+        finally:
+            wake.clear()
+
+    def _wake_poller(self):
+        if self._poll_wakeup is not None:
+            loop, wake = self._poll_wakeup
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(wake.set)
+
+    def _preheat_vehicle(self, vehicles):
+        matches = (
+            [car for car in vehicles if car.vin and car.vin.upper() == self.vin]
+            if self.vin else vehicles
+        )
+        return matches[0] if len(matches) == 1 and matches[0].vin else None
+
+    async def _read_preheat_state(self, car):
+        from polestar_api.exceptions import MfaRequiredError
+        from polestar_api.models.climate import ClimatizationRunningStatus
+
+        try:
+            async with asyncio.timeout(self.CLIMATE_READ_TIMEOUT_SECONDS):
+                climate = await car.get_climate()
+        except MfaRequiredError:
+            raise
+        except Exception:
+            # Unsupported or unreachable climate telemetry does not invalidate battery readings.
+            return None
+        if climate is None:
+            return None
+        if climate.is_active:
+            return "running"
+        if climate.running_status in (
+            ClimatizationRunningStatus.START_ATTEMPT, ClimatizationRunningStatus.START_AFTER_DELAY,
+        ):
+            return "starting"
+        if climate.running_status in (
+            ClimatizationRunningStatus.IDLE, ClimatizationRunningStatus.PRECLEANING_ONLY,
+        ):
+            return "idle"
+        return None
+
+    def _record_preheat_state(self, state, *, requested=False):
+        if state is None:
+            return
+        with self.lock:
+            now = time.monotonic()
+            # The provider can briefly return the old idle state after receiving a command.
+            if state == "idle" and now < self.preheat_start_until:
+                return
+            if state in self.PREHEAT_BUSY_STATES:
+                # The SDK exposes no vehicle timestamp. Repeated reads must not extend the run.
+                if requested or self.preheat_started_at is None:
+                    self.preheat_started_at = now
+            else:
+                self.preheat_started_at = None
+                if state == "idle" and self.preheat_state in self.PREHEAT_BUSY_STATES:
+                    self.preheat_retry_at = 0.0
+            self.preheat_state = state
+            self.preheat_updated_at = now
+            if requested:
+                self.preheat_start_until = now + self.PREHEAT_STATUS_GRACE_SECONDS
+            elif state != "starting":
+                self.preheat_start_until = 0.0
+
+    async def _poll_vehicle(self):
+        from polestar_api import PolestarApi
+
+        # Short-lived polling avoids the long-running streams used by
+        # the full Home Assistant integration.
+        async with PolestarApi(email=self.email, password=self.password, token_store=self.token_store) as api:
+            vehicles = await api.get_vehicles()
+            if not vehicles:
+                raise RuntimeError("No Polestar vehicle found for this account")
+            preheat_car = self._preheat_vehicle(vehicles)
+            if preheat_car is not None:
+                self._record_preheat_state(await self._read_preheat_state(preheat_car))
+            car = preheat_car or vehicles[0]
+            battery = await car.get_battery()
+            return {
+                "configured": True,
+                "connected": True,
+                "soc": self._number(battery, "charge_level", "battery_charge_level_percentage"),
+                "range_km": self._number(battery, "range_km", "estimated_distance_to_empty_km"),
+                "charging_status": self._text(battery, "charging_status", "status"),
+                "updated_at": datetime.now().isoformat(),
+                "vin_suffix": str(getattr(car, "vin", self.vin or ""))[-4:],
+            }
+
+    def request_preheat(self):
+        from polestar_api.exceptions import MfaRequiredError
+
+        if not self.cloud_lock.acquire(blocking=False):
+            return "Polestar is busy. Try again shortly.", 409
+        attempted_preheat = False
+        dispatched = False
+        result = None
+
+        def mark_dispatched():
+            nonlocal dispatched
+            dispatched = True
+
+        try:
+            snapshot = self.snapshot()
+            if not snapshot["configured"]:
+                return "Polestar is not configured.", 503
+            if snapshot.get("verification_required"):
+                return "Complete verification at polestar.com first.", 409
+            if snapshot["preheat_state"] in self.PREHEAT_BUSY_STATES:
+                return "Cabin preheating is already starting or running.", 409
+            now = time.monotonic()
+            if now < self.preheat_retry_at:
+                return "Wait one minute between preheat attempts.", 429
+            self.preheat_retry_at = now + self.PREHEAT_COOLDOWN_SECONDS
+            attempted_preheat = True
+            result = asyncio.run(asyncio.wait_for(
+                self._start_preheat(on_dispatch=mark_dispatched), self.PREHEAT_TIMEOUT_SECONDS,
+            ))
+            if result[1] in (200, 202):
+                self._record_preheat_state("starting", requested=True)
+            return result
+        except MfaRequiredError:
             with self.lock:
-                retry_interval = (
-                    max(self.interval, self.MFA_RETRY_INTERVAL)
-                    if self.data.get("verification_required") else self.interval
-                )
-            await asyncio.sleep(retry_interval)
+                self.data.pop("error", None)
+                self.data.update({"connected": False, "verification_required": True})
+            return "Complete verification at polestar.com first.", 409
+        except TimeoutError:
+            return "Preheat not confirmed. Check the Polestar app before retrying.", 504
+        except Exception:
+            return "Preheat not confirmed. Check the Polestar app before retrying.", 502
+        finally:
+            if dispatched and (result is None or result[1] not in {200, 202, 409}):
+                # The command may have reached the car even without a reply.
+                self._record_preheat_state("unconfirmed", requested=True)
+            self.cloud_lock.release()
+            if attempted_preheat and self.snapshot()["preheat_state"] in self.PREHEAT_BUSY_STATES:
+                self._wake_poller()
+
+    async def _start_preheat(self, *, on_dispatch=None):
+        from polestar_api import PolestarApi
+        from polestar_api.models.invocation import InvocationStatus
+
+        async with PolestarApi(email=self.email, password=self.password, token_store=self.token_store) as api:
+            vehicles = await api.get_vehicles()
+            car = self._preheat_vehicle(vehicles)
+            if car is None:
+                if self.vin:
+                    return "Configured Polestar VIN was not found or is ambiguous.", 409
+                return "Preheat needs one vehicle. Set POLESTAR_VIN to select your car.", 409
+
+            state = await self._read_preheat_state(car)
+            self._record_preheat_state(state)
+            if state in self.PREHEAT_BUSY_STATES:
+                if self.snapshot()["preheat_state"] == "unknown":
+                    return "Preheat status is stale. Check the Polestar app.", 409
+                return "Cabin preheating is already starting or running.", 409
+
+            result = await start_climate_once(api, car.vin, on_dispatch=on_dispatch)
+        status = getattr(getattr(result, "response", None), "status", None)
+        if status == InvocationStatus.SUCCESS:
+            return "Cabin preheating started.", 200
+        if status in {InvocationStatus.SENT, InvocationStatus.DELIVERED}:
+            return "Preheat requested. Check the Polestar app for confirmation.", 202
+        if status == InvocationStatus.CAR_OFFLINE:
+            return "Polestar reports the car is offline.", 409
+        if status in {
+            InvocationStatus.NOT_ALLOWED_PRIVACY_ENABLED,
+            InvocationStatus.NOT_ALLOWED_WRONG_USAGE_MODE,
+            InvocationStatus.NOT_ALLOWED_CONFLICTING_INVOCATION,
+        }:
+            return "Polestar rejected the preheat request.", 409
+        return "Preheat not confirmed. Check the Polestar app before retrying.", 502
 
     @staticmethod
     def _number(value, *names):
@@ -621,7 +815,14 @@ class PolestarMonitor:
 
     def snapshot(self):
         with self.lock:
-            return dict(self.data)
+            state = self.preheat_state
+            if state in self.PREHEAT_BUSY_STATES:
+                now = time.monotonic()
+                if now - self.preheat_started_at >= self.PREHEAT_STATUS_EXPIRY_SECONDS:
+                    state = "unknown"
+                elif now - self.preheat_updated_at >= self.PREHEAT_STATUS_GRACE_SECONDS:
+                    state = "unconfirmed"
+            return {**self.data, "preheat_state": state}
 
 
 class DailyEnergyTracker:
@@ -1082,13 +1283,14 @@ def data():
 
     if not SIMULATION_MODE:
         d["viessmann"] = viessmann.snapshot()
+        if polestar is not None:
+            d["polestar"] = {**polestar.snapshot(), "preheat_allowed": polestar_preheat_allowed()}
 
     if "error" in d:
         return jsonify(d)
 
     if not SIMULATION_MODE:
         d["wattpilot"] = wattpilot.snapshot()
-        d["polestar"] = polestar.snapshot()
 
     # Keep signed watt values for flow direction and formatted values for
     # compatibility with existing clients.
@@ -1097,6 +1299,34 @@ def data():
         d[key] = format_power(d[key])
 
     return jsonify(d)
+
+
+def polestar_preheat_allowed():
+    return (POLESTAR_PREHEAT_ENABLED and not SIMULATION_MODE
+            and app.config.get("POLESTAR_PREHEAT_LOOPBACK_BIND", False)
+            and request.remote_addr in {"127.0.0.1", "::1"}
+            and urlsplit(request.host_url).hostname in LOOPBACK_HOSTS
+            and not any(
+                name.lower().startswith("x-forwarded-")
+                or name.lower() in {"forwarded", "via", "x-real-ip"}
+                for name in request.headers.keys()
+            ))
+
+
+def polestar_preheat_request_allowed():
+    return polestar_preheat_allowed() and request.headers.get("Origin") == request.host_url.rstrip("/")
+
+
+@app.post("/polestar/preheat")
+def polestar_preheat():
+    # Loopback plus a literal local host blocks remote clients and DNS rebinding.
+    # Browsers must also send the same Origin before any vehicle command can run.
+    if not polestar_preheat_request_allowed():
+        return jsonify(message="Preheat is only available from the enabled local dashboard."), 403
+    if polestar is None:
+        return jsonify(message="Polestar is not configured."), 503
+    message, status = polestar.request_preheat()
+    return jsonify(message=message, preheat_state=polestar.snapshot().get("preheat_state")), status
 
 
 @app.route("/viessmann/connect")
@@ -1202,8 +1432,11 @@ def heating():
 
 
 if __name__ == "__main__":
+    host = os.environ.get("HOST", "127.0.0.1")
+    # External WSGI servers do not establish this local-only trust boundary.
+    app.config["POLESTAR_PREHEAT_LOOPBACK_BIND"] = host in LOOPBACK_HOSTS
     app.run(
-        host=os.environ.get("HOST", "127.0.0.1"),
+        host=host,
         port=int(os.environ.get("PORT", "8000")),
         debug=True,
         use_reloader=False,
