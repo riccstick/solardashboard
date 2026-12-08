@@ -242,7 +242,8 @@ class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
     async def test_preheat_targets_only_the_selected_car_and_distinguishes_pending(self):
         with patch.object(dashboard.threading.Thread, "start"):
             monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused", vin="selected")
-        car = Mock(vin="SELECTED", get_climate=AsyncMock(return_value=None))
+        idle = ClimatizationInfo(running_status=ClimatizationRunningStatus.IDLE)
+        car = Mock(vin="SELECTED", get_climate=AsyncMock(return_value=idle))
         api = Mock(get_vehicles=AsyncMock(return_value=[Mock(vin="OTHER"), car]))
         with (patch("polestar_api.PolestarApi") as client,
               patch.object(dashboard, "start_climate_once", new_callable=AsyncMock) as send):
@@ -254,6 +255,19 @@ class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 202)
         self.assertIn("for confirmation", message)
         send.assert_awaited_once_with(api, "SELECTED", on_dispatch=None)
+
+    async def test_preheat_does_not_send_without_verified_climate_status(self):
+        with patch.object(dashboard.threading.Thread, "start"):
+            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        for reply in (None, TimeoutError("Climate read timed out")):
+            with (self.subTest(reply=reply), patch("polestar_api.PolestarApi") as client,
+                  patch.object(dashboard, "start_climate_once", new_callable=AsyncMock) as send):
+                car = Mock(vin="TEST-VIN", get_climate=AsyncMock(side_effect=[reply]))
+                client.return_value.__aenter__.return_value = Mock(get_vehicles=AsyncMock(return_value=[car]))
+                message, status = await monitor._start_preheat()
+                self.assertEqual(status, 503)
+                self.assertIn("Cannot verify cabin climate status", message)
+                send.assert_not_awaited()
 
     async def test_preheat_does_not_send_if_parking_climate_is_already_running(self):
         with patch.object(dashboard.threading.Thread, "start"):
@@ -411,7 +425,10 @@ class PolestarPreheatTests(unittest.TestCase):
 
     def test_preheat_availability_is_local_even_without_an_inverter_reading(self):
         monitor = Mock()
-        monitor.snapshot.return_value = {"configured": True, "connected": True}
+        monitor.snapshot.return_value = {
+            "configured": True, "connected": True, "preheat_state": "idle", "preheat_pending": True,
+            "preheat_instance_id": "test-run", "preheat_revision": 23, "verification_required": False,
+        }
         viessmann = Mock()
         viessmann.snapshot.return_value = {"configured": False}
         solar = Mock()
@@ -425,13 +442,19 @@ class PolestarPreheatTests(unittest.TestCase):
             remote = client.get("/data", base_url="http://127.0.0.1",
                                 environ_base={"REMOTE_ADDR": "192.0.2.1"}).get_json()
         self.assertTrue(local["polestar"]["preheat_allowed"])
+        self.assertTrue(local["polestar"]["preheat_pending"])
+        self.assertEqual(local["polestar"]["preheat_instance_id"], "test-run")
+        self.assertEqual(local["polestar"]["preheat_revision"], 23)
         self.assertFalse(remote["polestar"]["preheat_allowed"])
         monitor.request_preheat.assert_not_called()
 
     def test_controls_require_local_same_origin_post(self):
         monitor = Mock()
         monitor.request_preheat.return_value = ("Cabin preheating started.", 200)
-        monitor.snapshot.return_value = {"preheat_state": "starting"}
+        monitor.snapshot.return_value = {
+            "preheat_state": "starting", "preheat_pending": False, "preheat_revision": 24,
+            "preheat_instance_id": "test-run", "verification_required": False,
+        }
         with (patch.object(dashboard, "SIMULATION_MODE", False),
               patch.object(dashboard, "POLESTAR_PREHEAT_ENABLED", True),
               patch.object(dashboard, "polestar", monitor), dashboard.app.test_client() as client):
@@ -456,7 +479,37 @@ class PolestarPreheatTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.get_json()["message"], "Cabin preheating started.")
             self.assertEqual(response.get_json()["preheat_state"], "starting")
+            self.assertFalse(response.get_json()["preheat_pending"])
+            self.assertEqual(response.get_json()["preheat_instance_id"], "test-run")
+            self.assertEqual(response.get_json()["preheat_revision"], 24)
+            self.assertFalse(response.get_json()["verification_required"])
             monitor.request_preheat.assert_called_once_with()
+
+    def test_preheat_post_and_data_share_order_and_verification_status(self):
+        with patch.object(dashboard.threading.Thread, "start"):
+            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        viessmann = Mock(snapshot=Mock(return_value={"configured": False}))
+        solar = Mock(snapshot=Mock(side_effect=lambda: {"error": "Inverter unavailable"}))
+        with (patch.object(dashboard, "SIMULATION_MODE", False),
+              patch.object(dashboard, "POLESTAR_PREHEAT_ENABLED", True),
+              patch.object(dashboard, "polestar", monitor),
+              patch.object(dashboard, "viessmann", viessmann),
+              patch.object(dashboard, "solar_monitor", solar),
+              patch.object(monitor, "_start_preheat", side_effect=MfaRequiredError("Private detail")),
+              dashboard.app.test_client() as client):
+            before = client.get("/data").get_json()["polestar"]
+            post = client.post("/polestar/preheat", headers={"Origin": "http://localhost"})
+            after = client.get("/data").get_json()["polestar"]
+
+        self.assertEqual(post.status_code, 409)
+        reply = post.get_json()
+        self.assertFalse(before["verification_required"])
+        self.assertTrue(reply["verification_required"])
+        self.assertTrue(after["verification_required"])
+        self.assertEqual(reply["preheat_instance_id"], before["preheat_instance_id"])
+        self.assertEqual(reply["preheat_instance_id"], after["preheat_instance_id"])
+        self.assertLess(before["preheat_revision"], reply["preheat_revision"])
+        self.assertLess(reply["preheat_revision"], after["preheat_revision"])
 
     def test_simulation_and_explicit_disable_do_not_send_commands(self):
         monitor = Mock()
@@ -485,7 +538,7 @@ class PolestarPreheatTests(unittest.TestCase):
                 self.assertEqual(client.post(route, headers=headers).status_code, 403)
         monitor.request_preheat.assert_not_called()
 
-    def test_preheat_is_rate_limited_and_reports_mfa_without_retrying(self):
+    def test_preheat_reports_mfa_without_retrying_or_starting_cooldown(self):
         with patch.object(dashboard.threading.Thread, "start"):
             monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
         with patch.object(monitor, "_start_preheat", new_callable=AsyncMock) as start:
@@ -495,17 +548,49 @@ class PolestarPreheatTests(unittest.TestCase):
             self.assertNotIn("Private", message)
             self.assertTrue(monitor.snapshot()["verification_required"])
             self.assertEqual(monitor.request_preheat()[1], 409)
-            monitor.data["verification_required"] = False
-            self.assertEqual(monitor.request_preheat()[1], 429)
+            self.assertEqual(monitor.preheat_retry_at, 0)
+            self.assertFalse(monitor.snapshot()["preheat_pending"])
             start.assert_awaited_once()
 
-    def test_accepted_preheat_wakes_poller_and_blocks_duplicate_requests(self):
+    def test_only_dispatched_preheat_attempts_consume_cooldown(self):
         with patch.object(dashboard.threading.Thread, "start"):
             monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        idle = ClimatizationInfo(running_status=ClimatizationRunningStatus.IDLE)
+        car = Mock(vin="TEST-VIN", get_climate=AsyncMock(side_effect=[TimeoutError, idle]))
+
+        async def send_offline(_api, _vin, *, on_dispatch):
+            on_dispatch()
+            return ClimatizationResponse(response=InvocationResponse(status=InvocationStatus.CAR_OFFLINE))
+
+        with (patch("polestar_api.PolestarApi") as client,
+              patch.object(dashboard, "start_climate_once", side_effect=send_offline) as send):
+            client.return_value.__aenter__.return_value = Mock(get_vehicles=AsyncMock(return_value=[car]))
+            self.assertEqual(monitor.request_preheat()[1], 503)
+            self.assertEqual(monitor.preheat_retry_at, 0)
+            send.assert_not_awaited()
+            self.assertEqual(monitor.request_preheat(), ("Polestar reports the car is offline.", 409))
+            self.assertEqual(monitor.request_preheat()[1], 429)
+            send.assert_awaited_once()
+
+    def test_preheat_reports_pending_until_accepted_then_wakes_the_poller(self):
+        with patch.object(dashboard.threading.Thread, "start"):
+            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        monitor._record_preheat_state("idle")
+        replies = []
+
+        async def accept(*, on_dispatch):
+            replies.append(monitor.snapshot())
+            on_dispatch()
+            replies.append(monitor.snapshot())
+            return "Requested.", 202
+
         with (patch.object(monitor, "_start_preheat", new_callable=AsyncMock) as start,
               patch.object(monitor, "_wake_poller") as wake):
-            start.return_value = ("Requested.", 202)
+            start.side_effect = accept
             self.assertEqual(monitor.request_preheat()[1], 202)
+            self.assertEqual([(r["preheat_pending"], r["preheat_state"]) for r in replies],
+                             [(True, "idle"), (True, "idle")])
+            self.assertFalse(monitor.snapshot()["preheat_pending"])
             self.assertEqual(monitor.snapshot()["preheat_state"], "starting")
             wake.assert_called_once()
             self.assertEqual(monitor.request_preheat()[1], 409)
@@ -518,6 +603,19 @@ class PolestarPreheatTests(unittest.TestCase):
             self.assertEqual(monitor.snapshot()["preheat_state"], "unknown")
             monitor._record_preheat_state("idle")
             self.assertEqual(monitor.snapshot()["preheat_state"], "idle")
+
+    def test_preheat_revision_restarts_with_a_new_instance_after_clock_moves_back(self):
+        with (patch.object(dashboard.threading.Thread, "start"),
+              patch.object(dashboard.time, "time_ns", return_value=2_000_000) as clock):
+            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+            first = monitor.snapshot()
+            clock.return_value = 1_000_000
+            second = monitor.snapshot()
+            restarted = dashboard.PolestarMonitor("driver@example.invalid", "unused").snapshot()
+        self.assertEqual([first["preheat_revision"], second["preheat_revision"], restarted["preheat_revision"]],
+                         [1, 2, 1])
+        self.assertEqual(first["preheat_instance_id"], second["preheat_instance_id"])
+        self.assertNotEqual(first["preheat_instance_id"], restarted["preheat_instance_id"])
 
     def test_preheat_lost_ack_keeps_control_locked_but_failure_before_send_does_not(self):
         for failed_at, error, expected_status in (
@@ -543,8 +641,10 @@ class PolestarPreheatTests(unittest.TestCase):
                 )
                 with patch.object(monitor, "_wake_poller") as wake:
                     self.assertEqual(monitor.request_preheat()[1], expected_status)
+                    self.assertFalse(monitor.snapshot()["preheat_pending"])
                     if failed_at == "metadata":
                         self.assertEqual(monitor.snapshot()["preheat_state"], "idle")
+                        self.assertEqual(monitor.preheat_retry_at, 0)
                         wake.assert_not_called()
                         connection.channel.request.assert_not_called()
                     else:
@@ -557,8 +657,11 @@ class PolestarPreheatTests(unittest.TestCase):
     def test_confirmed_early_end_clears_preheat_cooldown(self):
         with patch.object(dashboard.threading.Thread, "start"):
             monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
-        with patch.object(monitor, "_start_preheat", new_callable=AsyncMock) as start:
-            start.return_value = ("Requested.", 202)
+        async def accept(*, on_dispatch):
+            on_dispatch()
+            return "Requested.", 202
+
+        with patch.object(monitor, "_start_preheat", side_effect=accept) as start:
             self.assertEqual(monitor.request_preheat()[1], 202)
             self.assertGreater(monitor.preheat_retry_at, dashboard.time.monotonic())
             monitor._record_preheat_state("running")

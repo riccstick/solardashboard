@@ -98,10 +98,13 @@ sooner.
 **Preheat** or **H** starts a five-second countdown. Click
 **Cancel** or press **Esc** to cancel before the command is sent. Leaving
 the tab cancels the countdown. The button stays disabled while preheat starts
-or runs. The dashboard checks parking climate status about every 30 seconds
-during a run and clears the message when the car reports idle. If a command's
-reply is lost, the dashboard checks status without sending it again. Repeated
-climate readings do not extend the 32-minute tracking window. If status stays
+or runs. The dashboard only sends a start after confirming parking climate
+is idle. It checks status about every 30 seconds during a run and clears the
+message when the car reports idle. If a command's reply is lost, the dashboard
+checks status without resending and keeps the button disabled while the server
+handles the request. A failed status check before dispatch does not start the
+one-minute cooldown. Repeated climate readings do not extend the 32-minute
+tracking window. If status stays
 stale, check the Polestar app. The current client does not expose measured cabin
 temperature. The car manages the run; the dashboard does not schedule, extend,
 or retry it. Simulation and direct LAN access cannot send commands. Do not
@@ -245,7 +248,11 @@ Run the unit tests without requiring live solar hardware:
 
 ```bash
 uv run python -m unittest discover -v
+node --test tests/test_dashboard.cjs
 ```
+
+Open [tests/power_layout.html](tests/power_layout.html) in a browser to check
+the rendered card spacing and bounds around the narrow-layout breakpoint.
 
 Lint the Python source and tests:
 

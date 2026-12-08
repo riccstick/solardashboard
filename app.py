@@ -7,6 +7,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import requests
 from dotenv import load_dotenv
@@ -569,6 +570,9 @@ class PolestarMonitor:
         self.token_store = MemoryTokenStore()
         self._poll_wakeup = None
         self.preheat_retry_at = 0.0
+        self.preheat_pending = False
+        self.preheat_instance_id = uuid4().hex
+        self.preheat_revision = 0
         self.preheat_state = None
         self.preheat_start_until = 0.0
         self.preheat_started_at = None
@@ -714,6 +718,8 @@ class PolestarMonitor:
 
         if not self.cloud_lock.acquire(blocking=False):
             return "Polestar is busy. Try again shortly.", 409
+        with self.lock:
+            self.preheat_pending = True
         attempted_preheat = False
         dispatched = False
         result = None
@@ -721,6 +727,7 @@ class PolestarMonitor:
         def mark_dispatched():
             nonlocal dispatched
             dispatched = True
+            self.preheat_retry_at = time.monotonic() + self.PREHEAT_COOLDOWN_SECONDS
 
         try:
             snapshot = self.snapshot()
@@ -730,10 +737,8 @@ class PolestarMonitor:
                 return "Complete verification at polestar.com first.", 409
             if snapshot["preheat_state"] in self.PREHEAT_BUSY_STATES:
                 return "Cabin preheating is already starting or running.", 409
-            now = time.monotonic()
-            if now < self.preheat_retry_at:
+            if time.monotonic() < self.preheat_retry_at:
                 return "Wait one minute between preheat attempts.", 429
-            self.preheat_retry_at = now + self.PREHEAT_COOLDOWN_SECONDS
             attempted_preheat = True
             result = asyncio.run(asyncio.wait_for(
                 self._start_preheat(on_dispatch=mark_dispatched), self.PREHEAT_TIMEOUT_SECONDS,
@@ -754,6 +759,8 @@ class PolestarMonitor:
             if dispatched and (result is None or result[1] not in {200, 202, 409}):
                 # The command may have reached the car even without a reply.
                 self._record_preheat_state("unconfirmed", requested=True)
+            with self.lock:
+                self.preheat_pending = False
             self.cloud_lock.release()
             if attempted_preheat and self.snapshot()["preheat_state"] in self.PREHEAT_BUSY_STATES:
                 self._wake_poller()
@@ -771,6 +778,8 @@ class PolestarMonitor:
                 return "Preheat needs one vehicle. Set POLESTAR_VIN to select your car.", 409
 
             state = await self._read_preheat_state(car)
+            if state is None:
+                return "Cannot verify cabin climate status. Check the Polestar app.", 503
             self._record_preheat_state(state)
             if state in self.PREHEAT_BUSY_STATES:
                 if self.snapshot()["preheat_state"] == "unknown":
@@ -822,7 +831,14 @@ class PolestarMonitor:
                     state = "unknown"
                 elif now - self.preheat_updated_at >= self.PREHEAT_STATUS_GRACE_SECONDS:
                     state = "unconfirmed"
-            return {**self.data, "preheat_state": state}
+            # Order both HTTP responses under the same lock. A new monitor
+            # starts a new sequence regardless of changes to the wall clock.
+            self.preheat_revision += 1
+            return {
+                **self.data, "preheat_state": state, "preheat_pending": self.preheat_pending,
+                "preheat_instance_id": self.preheat_instance_id, "preheat_revision": self.preheat_revision,
+                "verification_required": self.data.get("verification_required", False),
+            }
 
 
 class DailyEnergyTracker:
@@ -1326,7 +1342,14 @@ def polestar_preheat():
     if polestar is None:
         return jsonify(message="Polestar is not configured."), 503
     message, status = polestar.request_preheat()
-    return jsonify(message=message, preheat_state=polestar.snapshot().get("preheat_state")), status
+    snapshot = polestar.snapshot()
+    return jsonify(
+        message=message, preheat_state=snapshot.get("preheat_state"),
+        preheat_pending=snapshot.get("preheat_pending"),
+        preheat_instance_id=snapshot.get("preheat_instance_id"),
+        preheat_revision=snapshot.get("preheat_revision"),
+        verification_required=snapshot.get("verification_required", False),
+    ), status
 
 
 @app.route("/viessmann/connect")

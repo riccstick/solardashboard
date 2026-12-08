@@ -1,6 +1,7 @@
 const MIN_ACTIVE_POWER_W = 15;
 const PREHEAT_DELAY_MS = 5000;
 const PREHEAT_MAX_LAG_MS = 1000;
+const PREHEAT_REQUEST_TIMEOUT_MS = 40000;
 const PREHEAT_ACTIVE_MESSAGES = {
     starting: "Preheat starting…",
     running: "Preheat running",
@@ -17,11 +18,17 @@ let hasEnergyTotals = false;
 let nextDataPoll = 0;
 let lastHandledDataPoll = 0;
 let preheatReady = false;
+let preheatVerificationRequired = false;
 let preheatInFlight = false;
+let preheatServerPending = false;
+let preheatChecking = false;
 let preheatCountdown = null;
 let preheatState = null;
-let preheatStatusLive = false;
-let preheatDataCutoff = 0;
+let preheatReplyMessage = "";
+let preheatInstanceId = null;
+const retiredPreheatInstances = new Set();
+let lastPreheatRevision = 0;
+let preheatRecoveryPoll = 0;
 
 function setText(id, value) {
     const element = document.getElementById(id);
@@ -118,10 +125,15 @@ function updatePolestar(polestar, poll) {
 
 function updatePreheatControl(polestar, poll) {
     const allowed = Boolean(polestar?.configured && polestar.preheat_allowed);
-    preheatReady = allowed && !polestar.verification_required;
+    const versioned = hasPreheatVersion(polestar);
+    if (versioned && !applyPreheatSnapshot(polestar, poll, true)) return;
+    preheatReady = allowed && versioned;
     document.getElementById("polestar-preheat-button").hidden = !allowed;
-    if (polestar && poll > preheatDataCutoff) updatePreheatState(polestar.preheat_state);
-    if (!preheatReady && preheatCountdown) cancelPolestarPreheat();
+    refreshPreheatControl();
+}
+
+function refreshPreheatControl() {
+    if (!canPreheat() && preheatCountdown) cancelPolestarPreheat();
     else renderPreheatButton();
 }
 
@@ -129,25 +141,63 @@ function preheatBusy() {
     return Object.hasOwn(PREHEAT_ACTIVE_MESSAGES, preheatState);
 }
 
-function updatePreheatState(state) {
-    if (state === preheatState) return;
-    preheatState = state;
-    if (preheatBusy()) cancelPolestarPreheat();
-    if (preheatBusy() || (!preheatInFlight && !preheatCountdown)) {
-        const message = preheatBusy() ? PREHEAT_ACTIVE_MESSAGES[state]
-            : state === "unknown" ? "Preheat status unavailable" : "";
-        if (message || preheatStatusLive) setText("polestar-preheat-status", message);
-        preheatStatusLive = Boolean(message);
+function canPreheat() {
+    return preheatReady && !preheatVerificationRequired && !preheatInFlight
+        && !preheatServerPending && !preheatChecking && !preheatBusy();
+}
+
+function hasPreheatVersion(snapshot) {
+    return typeof snapshot?.preheat_instance_id === "string" && snapshot.preheat_instance_id.length > 0
+        && Number.isSafeInteger(snapshot.preheat_revision) && snapshot.preheat_revision > 0;
+}
+
+function applyPreheatSnapshot(snapshot, poll, allowInstanceChange = false) {
+    if (!hasPreheatVersion(snapshot)) return false;
+    const { preheat_instance_id: instanceId, preheat_revision: revision } = snapshot;
+    if (instanceId !== preheatInstanceId) {
+        // Only a current poll can establish a new server instance.
+        if (!allowInstanceChange || retiredPreheatInstances.has(instanceId)) return false;
+        if (preheatInstanceId !== null) {
+            retiredPreheatInstances.add(preheatInstanceId);
+            cancelPolestarPreheat();
+        }
+        preheatInstanceId = instanceId;
+        lastPreheatRevision = 0;
+        preheatReplyMessage = "";
     }
+    if (revision <= lastPreheatRevision) return false;
+    lastPreheatRevision = revision;
+    preheatVerificationRequired = snapshot.verification_required === true;
+
+    const pending = snapshot.preheat_pending === true;
+    // A fresh HTTP response can still contain the idle reading from before dispatch.
+    const reconcile = preheatChecking && poll > preheatRecoveryPoll && snapshot.preheat_pending === false;
+    const state = snapshot.preheat_state ?? (reconcile ? "unknown" : null);
+    if (state !== preheatState || pending !== preheatServerPending) {
+        preheatReplyMessage = "";
+    }
+    preheatState = state;
+    preheatServerPending = pending;
+    if (reconcile) preheatChecking = false;
+    return true;
+}
+
+function preheatStatusMessage() {
+    if (preheatBusy()) return PREHEAT_ACTIVE_MESSAGES[preheatState];
+    if (preheatChecking) return "Preheat not confirmed · checking status…";
+    if (preheatInFlight || preheatServerPending) return "Requesting preheat…";
+    if (preheatCountdown) return "";
+    return preheatReplyMessage || (preheatState === "unknown" ? "Preheat status unavailable" : "");
 }
 
 function renderPreheatButton() {
     const id = "polestar-preheat-button";
     const button = document.getElementById(id);
     setText(id, preheatCountdown ? `Cancel · ${preheatCountdown.seconds}s` : "Preheat");
-    button.disabled = !preheatReady || preheatInFlight || preheatBusy();
+    button.disabled = !canPreheat();
     button.setAttribute("aria-keyshortcuts", preheatCountdown ? "Escape" : "H");
     button.title = preheatCountdown ? "Keyboard shortcut: Esc" : "Keyboard shortcut: H";
+    setText("polestar-preheat-status", preheatStatusMessage());
 }
 
 function cancelPolestarPreheat() {
@@ -160,15 +210,14 @@ function cancelPolestarPreheat() {
 }
 
 function queuePolestarPreheat() {
-    if (!preheatReady || preheatInFlight || preheatBusy() || preheatCountdown || document.hidden) return false;
+    if (!canPreheat() || preheatCountdown || document.hidden) return false;
     const countdown = {
         deadline: performance.now() + PREHEAT_DELAY_MS,
         expiresAt: Date.now() + PREHEAT_DELAY_MS + PREHEAT_MAX_LAG_MS,
         timer: null,
     };
     preheatCountdown = countdown;
-    preheatStatusLive = false;
-    setText("polestar-preheat-status", "");
+    preheatReplyMessage = "";
     setText("polestar-preheat-announcement", "Preheat in five seconds. Press Esc to cancel.");
 
     function tick() {
@@ -209,28 +258,38 @@ function togglePolestarPreheat() {
 }
 
 async function requestPolestarPreheat() {
-    const status = "polestar-preheat-status";
     setText("polestar-preheat-announcement", "");
     preheatInFlight = true;
     renderPreheatButton();
-    setText(status, "Requesting preheat…");
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), PREHEAT_REQUEST_TIMEOUT_MS);
     try {
         const response = await fetch("/polestar/preheat", {
             method: "POST", cache: "no-store", mode: "same-origin", redirect: "error",
+            signal: controller.signal,
         });
         const result = await response.json();
         if (typeof result.message !== "string" || !result.message) throw new Error("Missing preheat status");
-        if (Object.hasOwn(result, "preheat_state")) {
-            // An older /data response must not re-enable a newly started run.
-            preheatDataCutoff = nextDataPoll;
-            updatePreheatState(result.preheat_state);
+        const hasSnapshot = Object.hasOwn(result, "preheat_state");
+        if (hasSnapshot && result.preheat_instance_id !== preheatInstanceId
+            && !retiredPreheatInstances.has(result.preheat_instance_id)) {
+            throw new Error("Preheat server changed; refresh status");
         }
-        if (!preheatBusy()) setText(status, result.message);
+        // An older /data response must not re-enable a newly started run.
+        // The same server order also stops a delayed POST from undoing a newer poll.
+        const current = !hasSnapshot || applyPreheatSnapshot(result);
+        if (current && !preheatBusy() && !preheatServerPending) {
+            preheatReplyMessage = result.message;
+        }
     } catch {
-        if (!preheatBusy()) setText(status, "Preheat not confirmed. Check the Polestar app before retrying.");
+        // A missing reply does not tell us whether the command reached the car.
+        preheatChecking = true;
+        preheatRecoveryPoll = nextDataPoll;
     } finally {
+        window.clearTimeout(timeout);
         preheatInFlight = false;
         renderPreheatButton();
+        if (preheatChecking) void updateData();
     }
 }
 
@@ -461,7 +520,10 @@ async function updateData() {
         const response = await fetch("/data", { cache: "no-store" });
         if (!response.ok) throw new Error(`Data request failed (${response.status})`);
         const data = await response.json();
-        if (poll < lastHandledDataPoll) return;
+        if (poll < lastHandledDataPoll) {
+            if (applyPreheatSnapshot(data.polestar, poll)) refreshPreheatControl();
+            return;
+        }
         lastHandledDataPoll = poll;
         receivedData = true;
         latestViessmann = data.viessmann;

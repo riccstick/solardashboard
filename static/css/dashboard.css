@@ -204,18 +204,23 @@ body {
 .node--grid { top: 64%; left: 22%; }
 .node--battery { top: 64%; left: 78%; }
 
-.node--car { top: 13%; left: 50%; }
+.node--car { top: max(13%, 38px); left: 50%; }
 
 /* Leave room for the car tile when the top row would otherwise overlap it. */
 @container (max-width: 380px) {
+    .node--car { top: 14.5%; }
+    .node--grid,
+    .node--battery { top: 69%; }
     .diagram-board[data-car-active="true"] .node--solar,
-    .diagram-board[data-car-active="true"] .node--house { top: 35%; }
+    .diagram-board[data-car-active="true"] .node--house { top: 40%; }
+    .node .node-caption { display: block; }
+    .node .node-caption i { margin-inline-end: 5px; }
 }
 
 .node-readout {
     position: relative;
     display: grid;
-    gap: 4px;
+    gap: 8px;
 }
 
 .node-caption {
@@ -223,7 +228,7 @@ body {
     align-items: baseline;
     gap: 5px;
     color: var(--muted);
-    font-size: 0.75rem;
+    font-size: 0.8125rem;
     line-height: 1.15;
 }
 .node-caption i {
