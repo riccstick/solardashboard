@@ -147,10 +147,11 @@ body {
     container-type: inline-size;
     width: 100%;
     max-width: 760px;
-    min-height: 270px;
-    max-height: 330px;
-    aspect-ratio: 5 / 3;
     margin: 0 auto;
+}
+
+.diagram-nodes {
+    min-height: clamp(270px, 60cqw, 330px);
 }
 
 .diagram-flow {
@@ -190,8 +191,8 @@ body {
     position: absolute;
     box-sizing: border-box;
     /* Keep an 8px horizontal gap to the centered car tile on wider boards. */
-    width: clamp(98px, calc(28cqw - 8px), 180px);
-    padding: 8px clamp(8px, 1.5cqw, 12px);
+    width: clamp(min(100px, 38cqw), calc(30cqw - 8px), 198px);
+    padding: 10px clamp(8px, 1.5cqw, 12px);
     border: 1px solid color-mix(in srgb, var(--flow-color) 38%, var(--line));
     border-radius: 12px;
     background: var(--panel-end);
@@ -199,22 +200,60 @@ body {
     overflow: hidden;
 }
 
-.node--solar { top: 24%; left: 22%; }
-.node--house { top: 24%; left: 78%; }
-.node--grid { top: 64%; left: 22%; }
-.node--battery { top: 64%; left: 78%; }
+.node--solar { top: 24%; left: 20%; }
+.node--house { top: 24%; left: 80%; }
+.node--grid { top: 64%; left: 20%; }
+.node--battery { top: 64%; left: 80%; }
 
-.node--car { top: max(13%, 38px); left: 50%; }
+.node--car {
+    top: 0;
+    left: 50%;
+    transform: translateX(-50%);
+}
+
+@container (max-width: 380px) {
+    .node { padding-block: 9px; }
+    .node--grid,
+    .node--battery { top: 72%; }
+    .node .node-caption { display: block; font-size: 0.90625rem; }
+    .node .node-caption i { margin-inline-end: 5px; }
+}
+
+@container (width < 360px) {
+    .node--solar,
+    .node--grid { left: 22%; }
+    .node--house,
+    .node--battery { left: 78%; }
+}
 
 /* Leave room for the car tile when the top row would otherwise overlap it. */
-@container (max-width: 380px) {
-    .node--car { top: 14.5%; }
+@container (max-width: 460px) {
+    .diagram-board[data-car-active="true"] .diagram-nodes {
+        display: grid;
+        grid-template-columns: 40% 20% 40%;
+        grid-template-areas: "car car car" "solar hub house" "grid . battery";
+        align-content: space-between;
+        align-items: center;
+        justify-items: center;
+        row-gap: 12px;
+    }
+
+    .diagram-board[data-car-active="true"] .diagram-nodes > :is(.node, .hub) {
+        position: static;
+        transform: none;
+    }
+    .node--car { grid-area: car; }
+    .node--solar { grid-area: solar; }
+    .node--house { grid-area: house; }
+    .node--grid { grid-area: grid; }
+    .node--battery { grid-area: battery; }
+    .hub { grid-area: hub; }
+}
+
+@container (max-width: 260px) {
+    .node--car { padding-block: 7px; }
     .node--grid,
-    .node--battery { top: 69%; }
-    .diagram-board[data-car-active="true"] .node--solar,
-    .diagram-board[data-car-active="true"] .node--house { top: 40%; }
-    .node .node-caption { display: block; }
-    .node .node-caption i { margin-inline-end: 5px; }
+    .node--battery { top: 82%; }
 }
 
 .node-readout {
@@ -228,23 +267,25 @@ body {
     align-items: baseline;
     gap: 5px;
     color: var(--muted);
-    font-size: 0.8125rem;
+    font-size: 0.9375rem;
     line-height: 1.15;
 }
 .node-caption i {
     flex: none;
     color: var(--flow-color);
 }
+.node--car .node-caption { display: block; }
+.node--car .node-caption i { margin-inline-end: 5px; }
 .node-caption span { overflow-wrap: anywhere; }
 .node[data-available="false"] .node-caption { color: var(--heat); }
 
 .value {
     color: var(--flow-color);
     text-align: right;
-    font-size: clamp(1rem, 3cqw, 1.35rem);
+    font-size: clamp(1.125rem, max(calc(0.8125rem + 1.3cqw), 3.6cqw), 1.625rem);
     font-variant-numeric: tabular-nums;
     font-weight: 500;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
     line-height: 1;
 }
 
@@ -278,7 +319,8 @@ body {
     display: flex;
     flex: 1 0 auto;
     flex-direction: column;
-    justify-content: center;
+    justify-content: space-between;
+    row-gap: 3px;
     min-width: 0;
     padding-block: 7px;
     border-top: 1px solid var(--line);
@@ -286,13 +328,14 @@ body {
 
 .device-heading {
     display: flex;
+    flex-wrap: wrap;
     align-items: baseline;
     justify-content: space-between;
-    gap: 8px;
+    gap: 3px 8px;
 }
 .device-primary {
     margin-inline-start: auto;
-    font-size: 1.05rem;
+    font-size: 1.25rem;
     font-variant-numeric: tabular-nums;
     font-weight: 600;
     text-align: end;
@@ -309,11 +352,13 @@ body {
 }
 .device h3 {
     margin: 0;
-    font-size: 0.96rem;
+    font-size: 1.125rem;
     font-weight: 600;
 }
 .device h3 i { margin-right: 7px; color: var(--cool); }
-.device-summary { margin-top: 3px; }
+.device-summary {
+    font-size: 0.9375rem;
+}
 .device-summary > :not([hidden], :empty, .visually-hidden) ~ :not([hidden], :empty, .visually-hidden)::before {
     content: "· ";
     color: var(--muted);
@@ -339,7 +384,7 @@ body {
     background: var(--panel-end);
     color: var(--cool);
     font: inherit;
-    font-size: 0.83rem;
+    font-size: 0.875rem;
     cursor: pointer;
 }
 .device-button:disabled { color: var(--muted); cursor: default; }

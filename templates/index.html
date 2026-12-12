@@ -15,7 +15,7 @@
     <link rel="icon" href="{{ url_for('app_asset', filename='icons/icon-192.png') }}" sizes="192x192">
     <link rel="apple-touch-icon" href="{{ url_for('app_asset', filename='icons/apple-touch-icon.png') }}">
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=55) }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=64) }}">
     <link rel="stylesheet" href="{{ url_for('app_asset', filename='pwa.css') }}">
 </head>
 
@@ -75,43 +75,45 @@
                     {% endfor %}
                 </svg>
 
-                <div id="power-solar" class="node node--solar solar-reading" role="group" aria-labelledby="solar-label">
-                    <div class="node-readout">
-                        <div class="node-caption"><i class="fas fa-solar-panel" aria-hidden="true"></i><span id="solar-label">Solar</span></div>
-                        <div id="p_pv" class="value">-- W</div>
+                <div class="diagram-nodes">
+                    <div id="power-solar" class="node node--solar solar-reading" role="group" aria-labelledby="solar-label">
+                        <div class="node-readout">
+                            <div class="node-caption"><i class="fas fa-solar-panel" aria-hidden="true"></i><span id="solar-label">Solar</span></div>
+                            <div id="p_pv" class="value">-- W</div>
+                        </div>
                     </div>
-                </div>
 
-                <div id="power-house" class="node node--house house-reading" role="group" aria-labelledby="house-power-label">
-                    <div class="node-readout">
-                        <div class="node-caption"><i class="fas fa-house-chimney" aria-hidden="true"></i><span id="house-power-label">House</span></div>
-                        <div id="p_load" class="value">-- W</div>
+                    <div id="power-house" class="node node--house house-reading" role="group" aria-labelledby="house-power-label">
+                        <div class="node-readout">
+                            <div class="node-caption"><i class="fas fa-house-chimney" aria-hidden="true"></i><span id="house-power-label">House</span></div>
+                            <div id="p_load" class="value">-- W</div>
+                        </div>
                     </div>
-                </div>
 
-                <div id="power-grid" class="node node--grid grid-reading" role="group" aria-labelledby="grid-direction">
-                    <div class="node-readout">
-                        <div class="node-caption"><i class="fas fa-plug-circle-bolt" aria-hidden="true"></i><span id="grid-direction">Grid</span></div>
-                        <div id="p_grid" class="value">-- W</div>
+                    <div id="power-grid" class="node node--grid grid-reading" role="group" aria-labelledby="grid-direction">
+                        <div class="node-readout">
+                            <div class="node-caption"><i class="fas fa-plug-circle-bolt" aria-hidden="true"></i><span id="grid-direction">Grid</span></div>
+                            <div id="p_grid" class="value">-- W</div>
+                        </div>
                     </div>
-                </div>
 
-                <div id="power-battery" class="node node--battery battery-reading" role="group" aria-labelledby="battery-direction">
-                    <div class="node-readout">
-                        <div class="node-caption"><i class="fas fa-battery-half" aria-hidden="true"></i><span id="battery-direction">Battery</span></div>
-                        <div id="p_batt" class="value">-- W</div>
+                    <div id="power-battery" class="node node--battery battery-reading" role="group" aria-labelledby="battery-direction">
+                        <div class="node-readout">
+                            <div class="node-caption"><i class="fas fa-battery-half" aria-hidden="true"></i><span id="battery-direction">Battery</span></div>
+                            <div id="p_batt" class="value">-- W</div>
+                        </div>
                     </div>
-                </div>
 
-                <div id="power-car" class="node node--car car-reading" role="group" aria-labelledby="car-label" hidden>
-                    <div class="node-readout">
-                        <div class="node-caption"><i class="fas fa-car-side" aria-hidden="true"></i><span id="car-label">Car charging</span></div>
-                        <div id="p_car" class="value">-- W</div>
+                    <div id="power-car" class="node node--car car-reading" role="group" aria-labelledby="car-label" hidden>
+                        <div class="node-readout">
+                            <div class="node-caption"><i class="fas fa-car-side" aria-hidden="true"></i><span id="car-label">Car charging</span></div>
+                            <div id="p_car" class="value">-- W</div>
+                        </div>
                     </div>
-                </div>
 
-                <div class="hub" aria-hidden="true">
-                    <div id="flow-hub" class="hub-outer"><i class="fas fa-bolt"></i></div>
+                    <div class="hub" aria-hidden="true">
+                        <div id="flow-hub" class="hub-outer"><i class="fas fa-bolt"></i></div>
+                    </div>
                 </div>
             </div>
         </section>

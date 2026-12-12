@@ -7,10 +7,11 @@
 <main class="dashboard-layout">
     <h1>Live power layout check</h1>
     <output id="result">Running…</output>
-    <div class="diagram-board" data-car-active="true"></div>
+    <div class="diagram-board" data-car-active="true"><div class="diagram-nodes"></div></div>
 </main>
 <script>
     const board = document.querySelector(".diagram-board");
+    const nodes = board.querySelector(".diagram-nodes");
     const result = document.getElementById("result");
     for (const [kind, title, watts] of [
         ["solar", "Solar", "4.90 kW"],
@@ -19,7 +20,7 @@
         ["battery", "Battery discharging", "1.20 kW"],
         ["car", "Car charging", "7.40 kW"],
     ]) {
-        board.insertAdjacentHTML("beforeend", `
+        nodes.insertAdjacentHTML("beforeend", `
             <div class="node node--${kind} ${kind}-reading">
                 <div class="node-readout">
                     <div class="node-caption"><i style="display: inline-block; width: 1.25em" aria-hidden="true">●</i><span>${title}</span></div>
@@ -27,12 +28,12 @@
                 </div>
             </div>`);
     }
-    board.insertAdjacentHTML("beforeend", '<div class="hub"><div class="hub-outer">⚡</div></div>');
+    nodes.insertAdjacentHTML("beforeend", '<div class="hub"><div class="hub-outer">⚡</div></div>');
 
     function checkLayout(width) {
         board.style.width = `${width}px`;
         const outer = board.getBoundingClientRect();
-        const tiles = Array.from(board.children);
+        const tiles = Array.from(nodes.children);
         const boxes = tiles.map((tile) => tile.getBoundingClientRect());
         for (const [index, box] of boxes.entries()) {
             if (box.left < outer.left || box.right > outer.right || box.top < outer.top || box.bottom > outer.bottom) {
@@ -51,13 +52,39 @@
             if (gap < 7.9 || getComputedStyle(value).textAlign !== "right") {
                 throw new Error(`${width}px: incorrect title spacing or power alignment for ${tile.className}`);
             }
+            checkReadingBounds(value, width);
+        }
+    }
+
+    function checkReadingBounds(value, width) {
+        const range = document.createRange();
+        range.selectNodeContents(value);
+        const box = value.getBoundingClientRect();
+        for (const line of range.getClientRects()) {
+            if (line.left < box.left - 0.1 || line.right > box.right + 0.1) {
+                throw new Error(`${width}px: reading overflows its row: ${value.textContent}`);
+            }
         }
     }
 
     try {
-        const widths = [274, 320, 379, 380, 381, 560, 760];
+        const widths = [245, 274, 320, 350, 379, 380, 381, 560, 760];
         widths.forEach(checkLayout);
-        result.value = `PASS: rendered card bounds and spacing at ${widths.join(", ")} px.`;
+        const reading = board.querySelector(".node--house .value");
+        reading.style.fontSize = "1.40625rem";
+        reading.textContent = "22.00 kW";
+        checkLayout(245);
+        reading.style.fontSize = "";
+        reading.textContent = "1.40 kW";
+        const charging = board.querySelector(".node--car .value");
+        charging.textContent = "22.00 kW";
+        checkLayout(245);
+        checkLayout(274);
+        charging.style.fontSize = "1.40625rem";
+        checkLayout(350);
+        checkLayout(380);
+        checkLayout(381);
+        result.value = `PASS: card bounds at ${widths.join(", ")} px and enlarged charging text at 350/380/381 px.`;
     } catch (error) {
         result.value = `FAIL: ${error.message}`;
         throw error;

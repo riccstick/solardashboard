@@ -8,6 +8,7 @@ const PREHEAT_ACTIVE_MESSAGES = {
     unconfirmed: "Preheat unconfirmed · check the Polestar app",
 };
 const FLOW_KINDS = ["solar", "grid", "battery", "house", "car"];
+const FLOW_CARD_GAP = 8;
 let hasFlowLayout = false;
 
 const energyCells = document.querySelectorAll(".energy-table [data-energy-field]");
@@ -391,7 +392,7 @@ function nodeBoxInSvg(element, svgRect, scale) {
     };
 }
 
-function pathsBetweenBoxes(from, to) {
+function trimFlowSegment(from, to, fromBox, toBox) {
     const dx = to.x - from.x;
     const dy = to.y - from.y;
     const distance = Math.hypot(dx, dy);
@@ -399,13 +400,82 @@ function pathsBetweenBoxes(from, to) {
     const ux = dx / distance;
     const uy = dy / distance;
     // Keep each line clear of both tiles.
-    const trim = (box) => Math.min(box.halfWidth / Math.abs(ux), box.halfHeight / Math.abs(uy)) + 8;
-    const startTrim = trim(from);
-    const endTrim = trim(to);
+    const trim = (box) => box
+        ? Math.min(box.halfWidth / Math.abs(ux), box.halfHeight / Math.abs(uy)) + FLOW_CARD_GAP : 0;
+    const startTrim = trim(fromBox);
+    const endTrim = trim(toBox);
     if (distance <= startTrim + endTrim) return null;
-    const start = `${(from.x + ux * startTrim).toFixed(1)} ${(from.y + uy * startTrim).toFixed(1)}`;
-    const end = `${(to.x - ux * endTrim).toFixed(1)} ${(to.y - uy * endTrim).toFixed(1)}`;
-    return { forward: `M ${start} L ${end}`, reverse: `M ${end} L ${start}` };
+    return [
+        { x: from.x + ux * startTrim, y: from.y + uy * startTrim },
+        { x: to.x - ux * endTrim, y: to.y - uy * endTrim },
+    ];
+}
+
+function flowSegmentCrossesBox([from, to], box, padding = 0) {
+    let enter = 0;
+    let leave = 1;
+    for (const [axis, halfSize] of [["x", box.halfWidth], ["y", box.halfHeight]]) {
+        const low = box[axis] - halfSize - padding;
+        const high = box[axis] + halfSize + padding;
+        const delta = to[axis] - from[axis];
+        if (!delta) {
+            if (from[axis] <= low || from[axis] >= high) return false;
+        } else {
+            const first = (low - from[axis]) / delta;
+            const last = (high - from[axis]) / delta;
+            enter = Math.max(enter, Math.min(first, last));
+            leave = Math.min(leave, Math.max(first, last));
+            if (enter >= leave) return false;
+        }
+    }
+    return true;
+}
+
+function flowDetour(from, to, obstacles, width, height, blocked) {
+    // The shortest clear route can turn at any padded corner inside the board.
+    const points = [from, to];
+    for (const box of obstacles) {
+        for (const dx of [-1, 1]) {
+            for (const dy of [-1, 1]) {
+                const x = box.x + dx * (box.halfWidth + FLOW_CARD_GAP);
+                const y = box.y + dy * (box.halfHeight + FLOW_CARD_GAP);
+                if (x >= 0 && x <= width && y >= 0 && y <= height) points.push({ x, y });
+            }
+        }
+    }
+
+    const lengths = points.map((_, index) => index === 0 ? 0 : Infinity);
+    const routes = [[]];
+    const visited = new Set();
+    while (true) {
+        const next = lengths.reduce((best, length, index) =>
+            !visited.has(index) && length < (lengths[best] ?? Infinity) ? index : best, -1);
+        if (next === -1) return null;
+        if (next === 1) return routes[next];
+        visited.add(next);
+        for (const [index, point] of points.entries()) {
+            if (visited.has(index)) continue;
+            const segment = trimFlowSegment(points[next], point, next === 0 ? from : null, index === 1 ? to : null);
+            if (!segment || blocked(segment)
+                || (next !== 0 && flowSegmentCrossesBox(segment, from))
+                || (index !== 1 && flowSegmentCrossesBox(segment, to))) continue;
+            const [start, end] = segment;
+            const length = lengths[next] + Math.hypot(end.x - start.x, end.y - start.y);
+            if (length >= lengths[index]) continue;
+            lengths[index] = length;
+            routes[index] = next === 0 ? segment : [...routes[next], end];
+        }
+    }
+}
+
+function pathsBetweenBoxes(from, to, obstacles, width, height) {
+    // Leave room for SVG coordinate rounding at the detour corners.
+    const blocked = (segment) => obstacles.some((box) => flowSegmentCrossesBox(segment, box, FLOW_CARD_GAP - 0.1));
+    const direct = trimFlowSegment(from, to, from, to);
+    const route = direct && !blocked(direct) ? direct : flowDetour(from, to, obstacles, width, height, blocked);
+    if (!route) return null;
+    const path = (points) => points.map(({ x, y }, i) => `${i ? "L" : "M"} ${x.toFixed(1)} ${y.toFixed(1)}`).join(" ");
+    return { forward: path(route), reverse: path([...route].reverse()) };
 }
 
 function layoutFlowDiagram() {
@@ -416,16 +486,19 @@ function layoutFlowDiagram() {
     // Match the board's aspect ratio so paths use the same scale on both axes.
     const width = svg.viewBox.baseVal.width;
     const scale = width / rect.width;
-    const viewBox = `0 0 ${width} ${rect.height * scale}`;
+    const height = rect.height * scale;
+    const viewBox = `0 0 ${width} ${height}`;
     if (svg.getAttribute("viewBox") !== viewBox) svg.setAttribute("viewBox", viewBox);
     const hub = nodeBoxInSvg(document.getElementById("flow-hub"), rect, scale);
+    const visibleKinds = FLOW_KINDS.filter((kind) => kind !== "car" || board.dataset.carActive === "true");
+    const boxes = new Map(visibleKinds.map((kind) =>
+        [kind, nodeBoxInSvg(document.getElementById(`power-${kind}`), rect, scale)]));
     for (const kind of FLOW_KINDS) {
         const track = document.getElementById(`track-${kind}`);
-        const node = document.getElementById(`power-${kind}`);
         // The visible tracks run from each device toward the hub.
-        const hidden = kind === "car" && board.dataset.carActive !== "true";
-        const paths = hidden ? null
-            : pathsBetweenBoxes(nodeBoxInSvg(node, rect, scale), hub);
+        const node = boxes.get(kind);
+        const paths = node ? pathsBetweenBoxes(node, hub, [...boxes.values()].filter((box) => box !== node), width, height)
+            : null;
         const forward = paths?.forward ?? "";
         const reverse = paths?.reverse ?? "";
         const reverseTrack = document.getElementById(`track-${kind}-reverse`);

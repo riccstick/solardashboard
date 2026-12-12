@@ -43,25 +43,30 @@ function dashboard() {
         left: 10 + boardWidth * x - width / 2, top: 20 + boardHeight * y - height / 2, width, height,
     });
     const clamp = (min, size, max) => Math.min(max, Math.max(min, size));
-    nodes.get("flow-hub").getBoundingClientRect = () => box(0.5, 0.44, clamp(28, boardWidth * 0.06, 44));
-    const tileHeights = { solar: 57, grid: 57, battery: 57, house: 57, car: 57 };
+    const compactCharging = () => boardWidth <= 460 && board.dataset.carActive === "true";
+    const tileHeights = { solar: 66, grid: 66, battery: 66, house: 66, car: 66 };
+    const hubSize = () => clamp(28, boardWidth * 0.06, 44);
+    const bottomRowHeight = () => Math.max(tileHeights.grid, tileHeights.battery);
+    const middleCenter = () => (tileHeights.car + boardHeight - bottomRowHeight()) / (2 * boardHeight);
+    nodes.get("flow-hub").getBoundingClientRect = () =>
+        box(0.5, compactCharging() ? middleCenter() : 0.44, hubSize());
     for (const [kind, x, y] of [
-        ["solar", 0.22, 0.24], ["grid", 0.22, 0.64],
-        ["battery", 0.78, 0.64], ["house", 0.78, 0.24], ["car", 0.5, 0.13],
+        ["solar", 0.20, 0.24], ["grid", 0.20, 0.64],
+        ["battery", 0.80, 0.64], ["house", 0.80, 0.24], ["car", 0.5, 0],
     ]) {
         nodes.set(`track-${kind}`, element());
         nodes.set(`track-${kind}-reverse`, element());
         nodes.set(`flow-dot-shape-${kind}`, element());
         nodes.get(`power-${kind}`).getBoundingClientRect = () => {
-            const compactTop = boardWidth <= 380 && board.dataset.carActive === "true"
-                && (kind === "solar" || kind === "house");
-            let top = kind === "car" ? Math.max(y, 38 / boardHeight) : y;
-            if (boardWidth <= 380) {
-                if (compactTop) top = 0.40;
-                else if (kind === "car") top = 0.145;
-                else if (kind === "grid" || kind === "battery") top = 0.69;
+            let top = kind === "car" ? tileHeights[kind] / (2 * boardHeight) : y;
+            const left = boardWidth < 360 && !compactCharging() && x !== 0.5 ? (x < 0.5 ? 0.22 : 0.78) : x;
+            if (compactCharging() && kind !== "car") {
+                top = y === 0.24 ? middleCenter() : 1 - bottomRowHeight() / (2 * boardHeight);
+            } else if (boardWidth <= 380 && y === 0.64) {
+                top = boardWidth <= 260 ? 0.82 : 0.72;
             }
-            return box(x, top, clamp(98, boardWidth * 0.28 - 8, 180), tileHeights[kind]);
+            return box(left, top, clamp(Math.min(100, boardWidth * 0.38), boardWidth * 0.30 - 8, 198),
+                tileHeights[kind]);
         };
     }
     const energyCells = new Map();
@@ -1143,10 +1148,10 @@ test("resizing repositions the lines; charging leaves the other tiles in place o
     assert.notEqual(resizedSpokes[0], idleSpokes[0]);
     const [solarX, solarY, hubX, hubY] = resizedSpokes[0].match(/[\d.]+/g).map(Number);
     const scale = 760 / 480;
-    const solarCenter = [0.22 * 760, 0.24 * 570];
+    const solarCenter = [0.20 * 760, 0.24 * 570];
     const slope = (0.44 * 570 - solarCenter[1]) / (380 - solarCenter[0]);
     const horizontalGap = 8 / Math.hypot(1, slope);
-    assert.ok(Math.abs(solarY - (solarCenter[1] + 28.5 * scale + horizontalGap * slope)) < 0.1);
+    assert.ok(Math.abs(solarY - (solarCenter[1] + 33 * scale + horizontalGap * slope)) < 0.1);
     assert.ok(Math.abs(hubX - (380 - 14.4 * scale - horizontalGap)) < 0.1);
     assert.ok(Math.abs((hubY - solarY) / (hubX - solarX) - slope) < 0.001);
 
@@ -1177,7 +1182,7 @@ test("resizing repositions the lines; charging leaves the other tiles in place o
     assert.deepEqual(spokes(), idleSpokes);
 });
 
-test("the top charging tile shifts the solar and house tracks only on narrow boards", async () => {
+test("the top charging tile shifts tracks to make room on a narrow board", async () => {
     const ui = dashboard();
     ui.resize(274, 270);
     const kinds = ["solar", "house", "grid", "battery", "car"];
@@ -1198,7 +1203,7 @@ test("the top charging tile shifts the solar and house tracks only on narrow boa
     assert.ok(chargingSpokes.every(Boolean));
     assert.notEqual(chargingSpokes[0], idleSpokes[0]);
     assert.notEqual(chargingSpokes[1], idleSpokes[1]);
-    assert.deepEqual(chargingSpokes.slice(2, 4), idleSpokes.slice(2, 4));
+    assert.notDeepEqual(chargingSpokes.slice(2, 4), idleSpokes.slice(2, 4));
 
     const stopped = ui.poll();
     ui.replyData(2, { p_load_w: -800 });
@@ -1215,10 +1220,10 @@ test("all five flow tracks render for different board sizes", async () => {
     });
     await charging;
 
-    for (const [width, height] of [[274, 270], [381, 270], [560, 330], [760, 330]]) {
+    for (const [width, height] of [[245, 270], [274, 270], [350, 270], [381, 270], [560, 330], [760, 330]]) {
         ui.resize(width, height);
         for (const kind of ["solar", "house", "grid", "battery", "car"]) {
-            assert.ok(ui.node(`track-${kind}`).getAttribute("d"));
+            assert.ok(ui.node(`track-${kind}`).getAttribute("d"), `${kind} track missing at ${width}px`);
         }
     }
 });
