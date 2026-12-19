@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 from flask import Flask, jsonify, redirect, render_template, request, send_from_directory, url_for
 
 from polestar_preheat import start_climate_once
+from power_history import read_power_history, simulated_power_history
 from site_time import as_utc, hourly_bounds, site_timezone
 from viessmann import DEFAULT_REDIRECT_URI, ViessmannError, ViessmannMonitor, next_hot_water_window
 
@@ -114,6 +115,12 @@ class EnergyDatabase:
                 CREATE TABLE IF NOT EXISTS wattpilot_energy_intervals (
                     bucket_start TEXT PRIMARY KEY,
                     energy_wh REAL NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS battery_samples (
+                    sample_at INTEGER PRIMARY KEY,
+                    battery_w REAL,
+                    home_soc REAL,
+                    car_soc REAL
                 );
                 CREATE TABLE IF NOT EXISTS viessmann_samples (
                     sample_at TEXT PRIMARY KEY,
@@ -338,6 +345,23 @@ class EnergyDatabase:
             "energy_today_kwh": round(float(today_wh) / 1000, 3),
             "energy_7d_kwh": round(float(week_wh) / 1000, 3),
         }
+
+    def record_battery_sample(self, now, *, battery_w=None, home_soc=None, car_soc=None):
+        # Independent monitors can report in the same UTC minute.
+        minute = as_utc(now, self.site_zone).replace(second=0, microsecond=0)
+        with self.connect(timeout=0.5) as connection:
+            connection.execute("""
+                INSERT INTO battery_samples (sample_at, battery_w, home_soc, car_soc)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(sample_at) DO UPDATE SET
+                    battery_w=COALESCE(excluded.battery_w, battery_w),
+                    home_soc=COALESCE(excluded.home_soc, home_soc),
+                    car_soc=COALESCE(excluded.car_soc, car_soc)
+            """, (int(minute.timestamp()), battery_w, home_soc, car_soc))
+
+    def power_history(self, now=None):
+        with self.connect(timeout=1) as connection:
+            return read_power_history(connection, self.site_zone, now)
 
     def daily_history(self, limit=365):
         with self.connect() as connection:
@@ -683,12 +707,13 @@ class PolestarMonitor:
     PREHEAT_COOLDOWN_SECONDS = 60
     PREHEAT_BUSY_STATES = {"starting", "running", "unconfirmed"}
 
-    def __init__(self, email, password, vin=None, interval=600):
+    def __init__(self, email, password, vin=None, interval=600, *, sample_recorder=None):
         from polestar_api.auth import MemoryTokenStore
 
         self.email = email
         self.password = password
         self.vin = vin.strip().upper() if vin else None
+        self.sample_recorder = sample_recorder
         self.interval = interval
         self.lock = threading.Lock()
         self.cloud_lock = threading.Lock()
@@ -741,6 +766,12 @@ class PolestarMonitor:
             finally:
                 self.cloud_lock.release()
             snapshot = self.snapshot()
+            if (self.sample_recorder and snapshot["connected"] and self.charge_limit_vin
+                    and snapshot.get("soc") is not None):
+                try:
+                    self.sample_recorder(datetime.now(UTC), car_soc=snapshot["soc"])
+                except sqlite3.Error:
+                    pass
             retry_interval = self.interval
             if snapshot.get("verification_required"):
                 retry_interval = max(self.interval, self.MFA_RETRY_INTERVAL)
@@ -1260,7 +1291,21 @@ class SolarMonitor:
         self.interval = interval
         self.lock = threading.Lock()
         self.data = {"error": "Waiting for the first inverter reading"}
+        self.last_battery_minute = None
         threading.Thread(target=self._run, name="solar-monitor", daemon=True).start()
+
+    def _record_battery(self, snapshot, now):
+        minute = now.replace(second=0, microsecond=0)
+        if minute == self.last_battery_minute:
+            return
+        watts = snapshot.get("p_batt") if snapshot.get("battery_power_available") else None
+        if watts is None and snapshot["soc"] is None:
+            return
+        self.last_battery_minute = minute
+        try:
+            self.tracker.database.record_battery_sample(minute, battery_w=watts, home_soc=snapshot["soc"])
+        except sqlite3.Error:
+            pass
 
     def _run(self):
         while True:
@@ -1277,6 +1322,8 @@ class SolarMonitor:
                     })
                     snapshot = previous
             else:
+                # Record only fresh device readings, before the display's stale fallback.
+                self._record_battery(snapshot, datetime.now(UTC))
                 if snapshot["soc"] is None and previous.get("soc") is not None:
                     snapshot["soc"] = previous["soc"]
                     snapshot["temp"] = previous.get("temp")
@@ -1461,7 +1508,8 @@ if SIMULATION_MODE:
 else:
     simulation_monitor = None
     wattpilot = WattpilotMonitor(WATTPILOT_IP, WATTPILOT_PASSWORD, database)
-    polestar = PolestarMonitor(POLESTAR_EMAIL, POLESTAR_PASSWORD, POLESTAR_VIN)
+    polestar = PolestarMonitor(POLESTAR_EMAIL, POLESTAR_PASSWORD, POLESTAR_VIN,
+                               sample_recorder=database.record_battery_sample)
     viessmann = ViessmannMonitor(
         VIESSMANN_CLIENT_ID, VIESSMANN_REDIRECT_URI,
         Path(app.instance_path) / "viessmann_tokens.json",
@@ -1642,6 +1690,16 @@ def viessmann_callback():
     response.headers["Cache-Control"] = "no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
+
+
+@app.route("/history/power")
+def power_history():
+    try:
+        rows = simulated_power_history(SITE_TIMEZONE) if SIMULATION_MODE else database.power_history()
+    except sqlite3.Error:
+        rows = None
+    return render_template("power_history.html", rows=rows, simulation=SIMULATION_MODE,
+                           has_data=bool(rows and any(len(row) > 1 for row in rows)))
 
 
 @app.route("/history/daily")

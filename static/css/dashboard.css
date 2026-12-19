@@ -389,6 +389,8 @@ body {
     cursor: pointer;
 }
 .device-button:disabled { color: var(--muted); cursor: default; }
+.history-button { margin-inline-start: auto; text-decoration: none; }
+.history-button:hover { border-color: var(--cool); }
 .device-toggle:not([hidden]) {
     display: inline-flex;
     padding: 2px;

@@ -15,7 +15,7 @@
     <link rel="icon" href="{{ url_for('app_asset', filename='icons/icon-192.png') }}" sizes="192x192">
     <link rel="apple-touch-icon" href="{{ url_for('app_asset', filename='icons/apple-touch-icon.png') }}">
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=70) }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=73) }}">
     <link rel="stylesheet" href="{{ url_for('app_asset', filename='pwa.css') }}">
 </head>
 
@@ -46,6 +46,7 @@
             <div class="section-header">
                 <h2 id="live-power-heading">Live power</h2>
                 <p id="power-status" class="supporting-text" role="status">Waiting for readings</p>
+                <a class="device-button history-button" href="{{ url_for('power_history') }}">24 h history</a>
             </div>
             <div id="power-diagram" class="diagram-board" data-live="false" data-car-active="false">
                 <svg id="diagram-flow" class="diagram-flow" viewBox="0 0 760 760" aria-hidden="true" focusable="false">

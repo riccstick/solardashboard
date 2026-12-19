@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#090d10">
+    <title>Power history · Solar Dashboard</title>
+    <link rel="icon" href="{{ url_for('app_asset', filename='icons/icon-192.png') }}" sizes="192x192">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=73) }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/power_history.css', v=1) }}">
+</head>
+<body>
+<main class="dashboard-layout">
+    <header class="panel-header">
+        <div class="title-group">
+            <h1>Power history</h1>
+            {% if simulation %}<span class="simulation-badge">Simulation</span>{% endif %}
+        </div>
+        <a class="dashboard-link" href="{{ url_for('index') }}">Back to dashboard</a>
+    </header>
+    <div class="section-header">
+        <p class="supporting-text">Last 24 hours · Completed 5-minute intervals · Site time</p>
+        <a class="device-button history-button" href="{{ url_for('power_history') }}">Refresh</a>
+    </div>
+    {% if not has_data %}
+    <p class="dashboard-panel" role="status">
+        {% if rows is none %}Power history is temporarily unavailable.
+        {% else %}No completed readings in the last 24 hours. Check again after the next five-minute interval.{% endif %}
+    </p>
+    {% else %}
+    {% for kind, title in [('power', 'Power flows · kW'), ('soc', 'State of charge · %')] %}
+    <section class="dashboard-panel chart" id="{{ kind }}" aria-labelledby="{{ kind }}-heading">
+        <div class="section-header">
+            <h2 id="{{ kind }}-heading">{{ title }}</h2>
+            <time></time>
+        </div>
+        <div class="legend"></div>
+        <svg tabindex="0" role="slider" aria-labelledby="{{ kind }}-heading"
+             aria-describedby="chart-help" aria-valuemin="0" aria-valuemax="{{ rows|length - 1 }}"></svg>
+        <p class="supporting-text empty" hidden>No readings recorded for this chart yet.</p>
+        <p class="supporting-text">
+            {% if kind == 'power' %}
+            Total load includes car charging. Grid export and battery charging plot below zero.
+            {% else %}
+            Home battery and Polestar readings start when this version runs. Gaps mean no readings.
+            {% endif %}
+        </p>
+    </section>
+    {% endfor %}
+    <p class="supporting-text" id="chart-help">
+        Hover, touch or use arrow keys to inspect both charts. Select a legend item to hide or show its line.
+        Power is estimated from recorded intervals. Partial coverage can understate power.
+    </p>
+    <noscript>Enable JavaScript to view power history.</noscript>
+    <script type="application/json" id="history-data">{{ rows|tojson }}</script>
+    <script src="{{ url_for('static', filename='js/power_history.js', v=1) }}"></script>
+    {% endif %}
+</main>
+</body>
+</html>

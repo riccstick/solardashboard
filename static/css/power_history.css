@@ -1,0 +1,64 @@
+.chart {
+    margin-bottom: var(--panel-gap);
+    font-variant-numeric: tabular-nums;
+}
+.chart time {
+    font-size: 0.9rem;
+    color: var(--muted);
+}
+.legend {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+.legend button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 9px;
+    color: var(--text);
+    font-size: 0.85rem;
+}
+.legend button::before {
+    content: "";
+    width: 14px;
+    border-top: 3px solid var(--flow-color);
+}
+.legend span {
+    color: var(--flow-color);
+    min-width: 4ch;
+    text-align: right;
+}
+.legend button:hover { border-color: var(--flow-color); }
+.legend button[aria-pressed="false"] { opacity: 0.55; text-decoration: line-through; }
+.export-reading { --flow-color: #f0a878; }
+.chart svg {
+    display: block;
+    width: 100%;
+    height: clamp(240px, 33vh, 390px);
+    margin: 8px 0;
+    cursor: crosshair;
+    touch-action: pan-y;
+    overflow: visible;
+}
+#soc svg { height: clamp(145px, 19vh, 245px); }
+.chart svg:focus-visible { outline: 1px solid var(--cool); }
+.chart text { fill: var(--muted); font-size: 12px; }
+.chart line { stroke: var(--line); }
+.chart .zero { stroke: #667780; }
+.chart .cursor { stroke: var(--text); stroke-dasharray: 3 4; }
+.chart path {
+    fill: none;
+    stroke: var(--flow-color);
+    stroke-width: 2;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+}
+.chart circle { fill: var(--flow-color); stroke: var(--panel-end); }
+.chart .empty { margin: 24px 0; }
+@media (max-width: 600px) {
+    .legend { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .legend button { font-size: 0.8rem; gap: 4px; padding: 5px; }
+    .legend span { margin-inline-start: auto; }
+    .legend button::before { width: 8px; }
+}
