@@ -388,6 +388,25 @@ body {
     cursor: pointer;
 }
 .device-button:disabled { color: var(--muted); cursor: default; }
+#wattpilot-toggle:not([hidden]) {
+    display: inline-flex;
+    padding: 2px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--panel-end);
+}
+#wattpilot-toggle button {
+    border: 0;
+    padding: 4px 10px;
+    font-size: 0.9375rem;
+}
+#wattpilot-toggle button:enabled:hover { background: var(--line); }
+#wattpilot-toggle button[aria-pressed="true"] {
+    background: var(--cool);
+    color: var(--page);
+}
+#wattpilot-toggle button:focus-visible { outline: 2px solid var(--text); }
+#wattpilot-mode-status { color: var(--solar); }
 #viessmann-card h3 i { color: var(--heat); }
 #battery-device-card h3 i,
 #battery-device-soc { color: var(--flow-color); }

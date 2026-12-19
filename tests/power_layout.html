@@ -7,6 +7,7 @@
 <main class="dashboard-layout">
     <h1>Live power layout check</h1>
     <output id="result">Running…</output>
+    <span id="wattpilot-toggle" hidden><button>Eco</button><button>Standard</button></span>
     <div class="diagram-board" data-car-active="true"><div class="diagram-nodes"></div></div>
 </main>
 <script>
@@ -68,6 +69,10 @@
     }
 
     try {
+        const toggle = document.getElementById("wattpilot-toggle");
+        if (getComputedStyle(toggle).display !== "none") {
+            throw new Error("Hidden Wattpilot toggle still takes up space in Next Trip mode");
+        }
         const widths = [245, 274, 320, 350, 379, 380, 381, 560, 760];
         widths.forEach(checkLayout);
         const reading = board.querySelector(".node--house .value");

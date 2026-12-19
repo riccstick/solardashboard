@@ -15,6 +15,8 @@ from polestar_api.models.battery import Battery
 from polestar_api.models.climate import ClimatizationInfo, ClimatizationRunningStatus
 from polestar_api.models.climatization import ClimatizationResponse, ClimatizationStartRequest
 from polestar_api.models.invocation import InvocationResponse, InvocationStatus
+from wattpilot_api.models import LoadMode
+from websockets.exceptions import ConnectionClosedError
 
 # Importing app.py normally starts the hardware monitor threads. Simulation mode
 # keeps unit tests hermetic and avoids network access.
@@ -127,6 +129,56 @@ class EnergyDatabaseTests(unittest.TestCase):
         self.assertEqual(month["direct_solar_kwh"], 2.4)
         self.assertEqual(month["self_sufficiency_pct"], 62.5)
 
+    def test_wattpilot_retries_only_uncommitted_energy_in_original_buckets(self):
+        monitor = dashboard.WattpilotMonitor(None, None, self.database)
+        start = datetime(2026, 12, 19, 10, 4, 48, tzinfo=UTC)
+        charging = {"status": "Charging", "power_w": 3600}
+        write = self.database.add_wattpilot_energy
+        attempts = 0
+
+        def intermittent_write(wh, stamp):
+            nonlocal attempts
+            attempts += 1
+            if attempts in (1, 2, 4):
+                raise sqlite3.OperationalError("locked")
+            write(wh, stamp)
+
+        # Two missed intervals, then only the first bucket commits before another lock.
+        with patch.object(self.database, "add_wattpilot_energy", side_effect=intermittent_write):
+            results = [monitor._record_history(charging, start + timedelta(seconds=seconds))
+                       for seconds in (0, 5, 10, 15, 20, 25)]
+        self.assertEqual(results, [True, False, False, False, True, True])
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                "SELECT bucket_start, energy_wh FROM wattpilot_energy_intervals ORDER BY bucket_start"
+            ).fetchall()
+        self.assertEqual([tuple(row) for row in rows], [
+            ("2026-12-19T10:00:00+00:00", 10.0),
+            ("2026-12-19T10:05:00+00:00", 15.0),
+        ])
+
+    def test_wattpilot_replays_session_boundaries_and_peaks_in_order(self):
+        monitor = dashboard.WattpilotMonitor(None, None, self.database)
+        start = datetime(2026, 12, 19, 10, tzinfo=UTC)
+        first = {"status": "Charging", "power_w": 3600, "session_energy_kwh": 8.0}
+        second = {"status": "Charging", "power_w": 7200, "session_energy_kwh": 0.1}
+        stopped = {"status": "Ready", "power_w": 0}
+        self.assertTrue(monitor._record_history(first, start))
+        with patch.object(self.database, "record_charging", side_effect=sqlite3.OperationalError("locked")):
+            for seconds, sample in [(1, stopped), (2, stopped), (3, second),
+                                    (4, {**second, "power_w": 3000, "session_energy_kwh": 0.2})]:
+                self.assertFalse(monitor._record_history(sample, start + timedelta(seconds=seconds)))
+        self.assertTrue(monitor._record_history(stopped, start + timedelta(seconds=5)))
+        self.assertTrue(monitor._record_history(stopped, start + timedelta(seconds=6)))
+        latest, earliest = self.database.charging_history()
+        local = start.astimezone().replace(tzinfo=None)
+        self.assertEqual(earliest["ended_at"], (local + timedelta(seconds=1)).isoformat())
+        self.assertEqual(earliest["energy_kwh"], 8.0)
+        self.assertEqual(latest["started_at"], (local + timedelta(seconds=3)).isoformat())
+        self.assertEqual(latest["ended_at"], (local + timedelta(seconds=5)).isoformat())
+        self.assertEqual(latest["max_power_w"], 7200)
+        self.assertEqual(latest["energy_kwh"], 0.2)
+
     def test_charging_session_tracks_peak_and_closes(self):
         started = datetime(2026, 7, 25, 10)
         self.database.record_charging(
@@ -200,6 +252,165 @@ class DailyEnergyTrackerTests(unittest.TestCase):
 
         self.assertEqual(result["energy_used_today_kwh"], 0.0)
         self.assertEqual(result["energy_imported_today_kwh"], 0.0)
+
+
+class WattpilotModeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.charger = Mock(connected=True, mode=LoadMode.ECO, set_mode=AsyncMock())
+        self.monitor = dashboard.WattpilotMonitor(None, None, Mock())
+        self.monitor.database.wattpilot_energy_summary.return_value = {}
+        self.monitor.connection = (asyncio.get_running_loop(), self.charger)
+        self.monitor.data = {"configured": True, "connected": True, "mode": "Eco"}
+
+    async def test_switch_waits_for_feedback_and_rejects_concurrent_requests(self):
+        sent = asyncio.Event()
+        self.charger.set_mode.side_effect = lambda mode: sent.set()
+        change = asyncio.create_task(asyncio.to_thread(self.monitor.request_mode, "Standard"))
+        await asyncio.wait_for(sent.wait(), 1)
+        self.assertTrue(self.monitor.snapshot()["mode_pending"])
+        self.assertEqual(self.monitor.snapshot()["mode"], "Eco")
+        self.assertFalse(change.done())
+        self.assertEqual(self.monitor.request_mode("Eco")[1], 409)
+        self.charger.mode = LoadMode.DEFAULT
+        self.assertEqual((await change)[1], 200)
+        self.assertFalse(self.monitor.snapshot()["mode_pending"])
+        self.assertEqual(self.monitor.snapshot()["mode"], "Standard")
+        self.charger.set_mode.assert_awaited_once_with(LoadMode.DEFAULT)
+
+        self.charger.set_mode.side_effect = lambda mode: setattr(self.charger, "mode", mode)
+        self.assertEqual((await asyncio.to_thread(self.monitor.request_mode, "Eco"))[1], 200)
+        self.charger.set_mode.assert_awaited_with(LoadMode.ECO)
+        self.assertEqual(self.monitor.snapshot()["mode"], "Eco")
+
+    async def test_no_write_for_unchanged_next_trip_or_disconnected_modes(self):
+        self.assertEqual((await asyncio.to_thread(self.monitor.request_mode, "Eco"))[1], 200)
+        for mode in (LoadMode.NEXTTRIP, None):
+            self.charger.mode = mode
+            self.assertEqual((await asyncio.to_thread(self.monitor.request_mode, "Eco"))[1], 409)
+        self.charger.connected = False
+        self.assertEqual((await asyncio.to_thread(self.monitor.request_mode, "Eco"))[1], 503)
+        self.monitor.connection = None
+        self.assertEqual(self.monitor.request_mode("Eco")[1], 503)
+        self.charger.set_mode.assert_not_awaited()
+
+    async def test_unconfirmed_mode_does_not_change_readings_or_retry(self):
+        self.monitor.MODE_TIMEOUT = 0.1
+        result = await asyncio.to_thread(self.monitor.request_mode, "Standard")
+        self.assertEqual(result[1], 504)
+        self.assertEqual(self.monitor.snapshot()["mode"], "Eco")
+        self.assertFalse(self.monitor.snapshot()["mode_pending"])
+        self.charger.set_mode.assert_awaited_once()
+
+    async def test_disconnect_after_sending_leaves_mode_unconfirmed(self):
+        self.charger.set_mode.side_effect = lambda mode: setattr(self.charger, "connected", False)
+        result = await asyncio.to_thread(self.monitor.request_mode, "Standard")
+        self.assertEqual(result, ("Wattpilot mode not confirmed.", 504))
+        self.charger.set_mode.assert_awaited_once_with(LoadMode.DEFAULT)
+
+    async def test_connection_lost_during_send_never_retries_or_assumes_success(self):
+        for error in (ConnectionResetError(), ConnectionClosedError(None, None)):
+            with self.subTest(error=type(error).__name__):
+                async def lost_reply(mode):
+                    self.charger.mode = mode
+                    raise error
+
+                self.charger.mode = LoadMode.ECO
+                self.charger.set_mode = AsyncMock(side_effect=lost_reply)
+                result = await asyncio.to_thread(self.monitor.request_mode, "Standard")
+                self.assertEqual(result, ("Wattpilot mode not confirmed.", 504))
+                self.assertFalse(self.monitor.snapshot()["mode_pending"])
+                self.assertEqual(self.monitor.snapshot()["mode"], "Eco")
+                self.charger.set_mode.assert_awaited_once_with(LoadMode.DEFAULT)
+
+    async def test_history_write_errors_do_not_disconnect_the_live_charger(self):
+        self.charger.configure_mock(
+            connect=AsyncMock(), disconnect=AsyncMock(), car_connected=2, power=3.6,
+            energy_counter_since_start=0, energy_counter_total=0, amps1=16, amps2=0, amps3=0,
+        )
+        start = datetime(2026, 12, 19, 10, tzinfo=UTC)
+        self.monitor.last_energy_sample_at = start
+        db = self.monitor.database
+        db.add_wattpilot_energy.side_effect = [sqlite3.OperationalError("locked"), None, None]
+        db.record_charging.side_effect = [None, sqlite3.OperationalError("locked"), None]
+        readings = []
+
+        async def sample(delay):
+            self.assertEqual(delay, 1)
+            readings.append(self.monitor.snapshot())
+            if len(readings) == 3:
+                raise asyncio.CancelledError
+            self.charger.power += 1
+
+        with (patch("wattpilot_api.Wattpilot", return_value=self.charger),
+              patch("app.datetime") as clock,
+              patch("app.asyncio.sleep", side_effect=sample),
+              self.assertRaises(asyncio.CancelledError)):
+            clock.now.side_effect = [start + timedelta(seconds=i) for i in (1, 2, 3)]
+            await self.monitor._connection_loop()
+        self.assertEqual([r["power_w"] for r in readings], [3600, 4600, 5600])
+        self.assertTrue(all(r["connected"] for r in readings))
+        self.assertEqual([r.get("history_stale", False) for r in readings], [True, True, False])
+        self.assertEqual(db.record_charging.call_count, 3)
+        self.assertEqual(db.add_wattpilot_energy.call_count, 3)
+        self.charger.connect.assert_awaited_once()
+
+    def test_data_keeps_live_readings_when_wattpilot_history_is_locked(self):
+        totals = {"energy_today_kwh": 2.5, "energy_7d_kwh": 18.0}
+        self.monitor.database.wattpilot_energy_summary.side_effect = [
+            sqlite3.OperationalError("database is locked"), totals,
+        ]
+        solar = Mock(snapshot=Mock(side_effect=lambda: dict(p_pv=900, p_grid=0, p_load=-900, p_batt=0)))
+        with (patch.object(dashboard, "SIMULATION_MODE", False),
+              patch.object(dashboard, "wattpilot", self.monitor),
+              patch.object(dashboard, "solar_monitor", solar),
+              patch.object(dashboard, "viessmann", Mock(snapshot=Mock(return_value={"connected": True}))),
+              dashboard.app.test_client() as client):
+            response = client.get("/data")
+            self.assertEqual(response.status_code, 200)
+            data = response.get_json()
+            self.assertEqual(data["p_pv_w"], 900)
+            self.assertTrue(data["viessmann"]["connected"])
+            self.assertEqual(data["wattpilot"]["mode"], "Eco")
+            self.assertTrue(data["wattpilot"]["history_stale"])
+            recovered = client.get("/data").get_json()["wattpilot"]
+            self.assertFalse(recovered.get("history_stale"))
+            for key, value in totals.items():
+                self.assertNotIn(key, data["wattpilot"])
+                self.assertEqual(recovered[key], value)
+
+    def test_only_local_same_origin_requests_can_set_eco_or_standard(self):
+        monitor = Mock()
+        monitor.request_mode.return_value = ("Mode confirmed.", 200)
+        monitor.snapshot.return_value = self.monitor.snapshot()
+        solar = Mock()
+        solar.snapshot.side_effect = lambda: {"error": "Inverter unavailable"}
+        origin = {"Origin": "http://localhost"}
+        path = "/wattpilot/mode"
+        with (patch.dict(dashboard.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": True}),
+              patch.object(dashboard, "SIMULATION_MODE", False),
+              patch.object(dashboard, "POLESTAR_PREHEAT_ENABLED", False),
+              patch.object(dashboard, "wattpilot", monitor),
+              patch.object(dashboard, "solar_monitor", solar),
+              patch.object(dashboard, "viessmann", Mock(snapshot=Mock(return_value={}))),
+              dashboard.app.test_client() as client):
+            self.assertTrue(client.get("/data").get_json()["wattpilot"]["mode_allowed"])
+            self.assertEqual(client.get(path).status_code, 405)
+            for body in ({}, [], {"mode": 4}, {"mode": "Next trip"}, {"mode": ["Eco"]}):
+                self.assertEqual(client.post(path, headers=origin, json=body).status_code, 400)
+            for headers in ({}, {"Origin": "https://example.org"}, {**origin, "Via": "proxy"}):
+                self.assertEqual(client.post(path, headers=headers, json={"mode": "Eco"}).status_code, 403)
+            remote = {"REMOTE_ADDR": "192.0.2.1"}
+            self.assertFalse(client.get("/data", environ_base=remote).get_json()["wattpilot"]["mode_allowed"])
+            self.assertEqual(client.post(path, headers=origin, json={"mode": "Eco"},
+                                         environ_base=remote).status_code, 403)
+            with patch.object(dashboard, "SIMULATION_MODE", True):
+                self.assertEqual(client.post(path, headers=origin, json={"mode": "Eco"}).status_code, 403)
+            with patch.dict(dashboard.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": False}):
+                self.assertEqual(client.post(path, headers=origin, json={"mode": "Eco"}).status_code, 403)
+            monitor.request_mode.assert_not_called()
+            for mode in ("Eco", "Standard"):
+                self.assertEqual(client.post(path, headers=origin, json={"mode": mode}).status_code, 200)
+                monitor.request_mode.assert_called_with(mode)
 
 
 class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
@@ -419,7 +630,7 @@ class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
 
 class PolestarPreheatTests(unittest.TestCase):
     def setUp(self):
-        local_bind = patch.dict(dashboard.app.config, {"POLESTAR_PREHEAT_LOOPBACK_BIND": True})
+        local_bind = patch.dict(dashboard.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": True})
         local_bind.start()
         self.addCleanup(local_bind.stop)
 
@@ -534,7 +745,7 @@ class PolestarPreheatTests(unittest.TestCase):
             for name in ("Forwarded", "X-Forwarded-For", "X-Forwarded-Proto", "X-Real-IP", "Via"):
                 with self.subTest(header=name):
                     self.assertEqual(client.post(route, headers={**headers, name: "test"}).status_code, 403)
-            with patch.dict(dashboard.app.config, {"POLESTAR_PREHEAT_LOOPBACK_BIND": False}):
+            with patch.dict(dashboard.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": False}):
                 self.assertEqual(client.post(route, headers=headers).status_code, 403)
         monitor.request_preheat.assert_not_called()
 

@@ -15,7 +15,7 @@
     <link rel="icon" href="{{ url_for('app_asset', filename='icons/icon-192.png') }}" sizes="192x192">
     <link rel="apple-touch-icon" href="{{ url_for('app_asset', filename='icons/apple-touch-icon.png') }}">
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=64) }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=66) }}">
     <link rel="stylesheet" href="{{ url_for('app_asset', filename='pwa.css') }}">
 </head>
 
@@ -169,10 +169,17 @@
                 <article id="wattpilot-energy-card" class="device" hidden>
                     <div class="device-heading">
                         <h3><i class="fas fa-charging-station" aria-hidden="true"></i>Wattpilot</h3>
-                        <strong id="wattpilot-mode" class="device-primary"></strong>
+                        <strong id="wattpilot-mode" class="device-primary">
+                            <span id="wattpilot-mode-label" hidden></span>
+                            <span id="wattpilot-toggle" role="group" aria-label="Wattpilot charging mode">
+                                <button id="wattpilot-eco" class="device-button" type="button" disabled aria-pressed="false">Eco</button>
+                                <button id="wattpilot-standard" class="device-button" type="button" disabled aria-pressed="false">Standard</button>
+                            </span>
+                        </strong>
                     </div>
                     <p class="device-summary supporting-text">
                         <span id="wattpilot-status"></span>
+                        <span id="wattpilot-mode-status" role="status"></span>
                         <span><span id="wattpilot-energy-today"></span> today</span>
                         <span><span id="wattpilot-energy-7d"></span> last 7 days</span>
                     </p>
@@ -222,7 +229,7 @@
     </section>
 </main>
 
-<script src="{{ url_for('static', filename='js/dashboard.js', v=55) }}"></script>
+<script src="{{ url_for('static', filename='js/dashboard.js', v=67) }}"></script>
 <script src="{{ url_for('app_asset', filename='pwa.js') }}"></script>
 
 </body>

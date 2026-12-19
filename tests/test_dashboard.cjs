@@ -129,6 +129,7 @@ function dashboard() {
             context.layoutFlowDiagram();
         },
         updateHeatPump: context.updateViessmann,
+        switchMode: context.switchWattpilotMode,
         preheat: context.queuePolestarPreheat,
         clickPreheat: context.togglePolestarPreheat,
         setHidden(hidden) {
@@ -989,6 +990,177 @@ test("inverter and network outages mark retained car readings as stale", async (
     ui.reject(3);
     await networkOutage;
     assert.deepEqual(deviceStatuses(), Array(2).fill("Last readings · live status unavailable"));
+});
+
+const ecoCharger = { configured: true, connected: true, mode: "Eco", mode_allowed: true };
+
+test("Wattpilot switches once and only highlights the reported mode", async () => {
+    const ui = dashboard();
+    const eco = ui.node("wattpilot-eco");
+    const standard = ui.node("wattpilot-standard");
+    const live = ui.poll();
+    ui.replyData(0, { wattpilot: ecoCharger });
+    await live;
+    assert.equal(eco.getAttribute("aria-pressed"), "true");
+    assert.equal(eco.disabled, true);
+    assert.equal(standard.disabled, false);
+    await ui.switchMode("Eco");
+    const change = ui.switchMode("Standard");
+    await ui.switchMode("Standard");
+    assert.equal(ui.requests.length, 2);
+    assert.equal(ui.requests[1].url, "/wattpilot/mode");
+    assert.equal(ui.requests[1].options.method, "POST");
+    assert.deepEqual(JSON.parse(ui.requests[1].options.body), { mode: "Standard" });
+    assert.equal(standard.getAttribute("aria-pressed"), "false");
+    assert.equal(standard.disabled, true);
+    const delayed = ui.poll();
+    ui.replyData(1, {});
+    await change;
+    ui.replyData(2, { wattpilot: ecoCharger });
+    await delayed;
+    assert.equal(standard.disabled, true);
+    assert.equal(ui.requests[3].url, "/data");
+    ui.replyData(3, { wattpilot: { ...ecoCharger, mode: "Standard" } });
+    await new Promise(setImmediate);
+    assert.equal(standard.getAttribute("aria-pressed"), "true");
+    assert.equal(eco.disabled, false);
+    assert.equal(ui.node("wattpilot-mode-status").textContent, "");
+});
+
+test("Wattpilot cannot change unavailable, read-only, pending or Next trip readings", async () => {
+    const ui = dashboard();
+    for (const state of [
+        { connected: false }, { mode_allowed: false }, { mode_pending: true }, { mode: "Next trip" },
+    ]) {
+        const poll = ui.poll();
+        ui.replyData(ui.requests.length - 1, { wattpilot: { ...ecoCharger, ...state } });
+        await poll;
+        assert.equal(ui.node("wattpilot-standard").disabled, true);
+        assert.equal(ui.node("wattpilot-eco").disabled, true);
+        await ui.switchMode("Standard");
+    }
+    assert.equal(ui.node("wattpilot-toggle").hidden, true);
+    assert.equal(ui.node("wattpilot-mode-label").textContent, "Next trip");
+    const live = ui.poll();
+    ui.replyData(4, { wattpilot: ecoCharger });
+    await live;
+    const lost = ui.poll();
+    ui.reject(5);
+    await lost;
+    assert.equal(ui.node("wattpilot-standard").disabled, true);
+    assert.equal(ui.node("wattpilot-eco").getAttribute("aria-pressed"), "false");
+    await ui.switchMode("Standard");
+    assert.equal(ui.requests.length, 6);
+});
+
+test("a Wattpilot conflict ends when the other request finishes without changing mode", async () => {
+    const ui = dashboard();
+    const live = ui.poll();
+    ui.replyData(0, { wattpilot: ecoCharger });
+    await live;
+    const change = ui.switchMode("Standard");
+    ui.requests[1].resolve({
+        ok: false, status: 409, json: async () => ({ message: "Mode change already in progress." }),
+    });
+    await change;
+    ui.replyData(2, { wattpilot: { ...ecoCharger, mode_pending: true } });
+    await new Promise(setImmediate);
+    assert.equal(ui.node("wattpilot-mode-status").textContent, "Switching…");
+    assert.equal(ui.node("wattpilot-standard").disabled, true);
+    const settled = ui.poll();
+    ui.replyData(3, { wattpilot: { ...ecoCharger, mode_pending: false } });
+    await settled;
+    assert.equal(ui.node("wattpilot-mode-status").textContent, "");
+    assert.equal(ui.node("wattpilot-standard").disabled, false);
+});
+
+test("a Wattpilot 503 clears on reconnect even when the mode stays unchanged", async () => {
+    const ui = dashboard();
+    const live = ui.poll();
+    ui.replyData(0, { wattpilot: ecoCharger });
+    await live;
+    const change = ui.switchMode("Standard");
+    ui.requests[1].resolve({
+        ok: false, status: 503, json: async () => ({ message: "Wattpilot unavailable." }),
+    });
+    await change;
+    ui.replyData(2, { wattpilot: { ...ecoCharger, connected: false } });
+    await new Promise(setImmediate);
+    assert.equal(ui.node("wattpilot-status").textContent, "Wattpilot unavailable");
+    assert.equal(ui.node("wattpilot-standard").disabled, true);
+    const reconnected = ui.poll();
+    ui.replyData(3, { wattpilot: { ...ecoCharger, status: "Ready" } });
+    await reconnected;
+    assert.equal(ui.node("wattpilot-status").textContent, "Ready");
+    assert.equal(ui.node("wattpilot-mode-status").textContent, "");
+    assert.equal(ui.node("wattpilot-standard").disabled, false);
+});
+
+test("an unconfirmed Wattpilot change survives outages until a live reading matches", async () => {
+    const ui = dashboard();
+    const live = ui.poll();
+    ui.replyData(0, { wattpilot: ecoCharger });
+    await live;
+    const change = ui.switchMode("Standard");
+    ui.reject(1);
+    await change;
+    ui.reject(2);
+    await new Promise(setImmediate);
+    assert.equal(ui.node("wattpilot-standard").disabled, true);
+    const disconnected = ui.poll();
+    ui.replyData(3, { wattpilot: { ...ecoCharger, connected: false, mode: "Standard" } });
+    await disconnected;
+    const reconnected = ui.poll();
+    ui.replyData(4, { wattpilot: ecoCharger });
+    await reconnected;
+    assert.equal(ui.node("wattpilot-mode-status").textContent, "Mode not confirmed");
+    assert.equal(ui.node("wattpilot-standard").disabled, false);
+    const confirmed = ui.poll();
+    ui.replyData(5, { wattpilot: { ...ecoCharger, mode: "Standard" } });
+    await confirmed;
+    assert.equal(ui.node("wattpilot-mode-status").textContent, "");
+    assert.equal(ui.requests.filter((request) => request.options.method === "POST").length, 1);
+});
+
+test("a lost Wattpilot reply triggers a read, not a second write", async () => {
+    const ui = dashboard();
+    const live = ui.poll();
+    ui.replyData(0, { wattpilot: ecoCharger });
+    await live;
+    const change = ui.switchMode("Standard");
+    ui.advanceTime(10000);
+    await change;
+    assert.equal(ui.requests[2].url, "/data");
+    ui.replyData(2, { wattpilot: ecoCharger });
+    await new Promise(setImmediate);
+    assert.equal(ui.node("wattpilot-mode-status").textContent, "Mode not confirmed");
+    assert.equal(ui.node("wattpilot-eco").getAttribute("aria-pressed"), "true");
+    assert.equal(ui.node("wattpilot-standard").disabled, false);
+    const late = ui.poll();
+    ui.replyData(3, { wattpilot: { ...ecoCharger, mode: "Standard" } });
+    await late;
+    assert.equal(ui.node("wattpilot-mode-status").textContent, "");
+});
+
+test("live Wattpilot feedback survives a solar outage and a lost mode reply", async () => {
+    const ui = dashboard();
+    const fresh = ui.poll();
+    ui.replyData(0, { error: "Inverter unavailable", wattpilot: ecoCharger });
+    await fresh;
+    assert.equal(ui.node("wattpilot-standard").disabled, false);
+    const change = ui.switchMode("Standard");
+    const feedback = ui.poll();
+    const data = { error: "Inverter unavailable", wattpilot: { ...ecoCharger, mode: "Standard" } };
+    ui.replyData(2, data);
+    await feedback;
+    ui.reject(1);
+    await change;
+    ui.replyData(3, data);
+    await new Promise(setImmediate);
+    assert.equal(ui.node("wattpilot-mode-status").textContent, "");
+    assert.equal(ui.node("wattpilot-standard").getAttribute("aria-pressed"), "true");
+    assert.equal(ui.node("wattpilot-eco").disabled, false);
+    assert.equal(ui.requests.filter((request) => request.options.method === "POST").length, 1);
 });
 
 test("stale Fronius totals never get mixed with new Wattpilot power", async () => {

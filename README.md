@@ -48,9 +48,17 @@ SIMULATION_MODE=false
 SIMULATION_DATABASE_PATH=instance/simulation.db
 ```
 
-The Wattpilot settings are optional. When both are present, the dashboard opens
-a read-only local WebSocket connection and displays live car-charging data. Give
-the Wattpilot a fixed DHCP lease so its address does not change.
+The optional Wattpilot IP and password enable live charging data over a local
+WebSocket. Give the Wattpilot a fixed DHCP lease so its address does not change.
+
+In **Devices**, select **Eco** or **Standard** to switch modes immediately.
+Eco uses the charger's configured PV surplus or flexible tariff rules.
+Standard can draw grid power at the configured current. The highlight follows
+the mode reported by the charger. Next Trip stays read-only.
+
+Mode changes require `uv run python app.py` with `HOST=127.0.0.1`. Open the
+dashboard through `localhost` or `127.0.0.1`, directly or through the SSH
+tunnel below. Simulation and remote views are read-only.
 
 Daily solar totals and Wattpilot charging sessions are stored in the SQLite
 database at `instance/solar_dashboard.db`. Collection runs in the background as
@@ -67,6 +75,10 @@ the repeated fall-back hour cannot be separated retroactively.
 Wattpilot energy delivered to the car is integrated from live charging power
 into five-minute UTC buckets. The dashboard shows today's total, the last
 seven site calendar days, and live car power only while charging is active.
+During SQLite write failures, the dashboard holds unsaved energy buckets and
+session changes in memory and retries them on the next Wattpilot reading.
+Restarting before the database recovers loses those pending writes.
+
 On upgrade, legacy Wattpilot energy timestamps are converted from the recording
 server's time zone, which defaults to the current server's zone. If you copied
 the database from a server in a different zone, set `WATTPILOT_LEGACY_TIMEZONE`

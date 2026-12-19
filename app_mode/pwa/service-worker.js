@@ -1,9 +1,9 @@
-const CACHE_NAME = "solar-dashboard-v64";
+const CACHE_NAME = "solar-dashboard-v67";
 const APP_SHELL = [
     "/",
     "/manifest.webmanifest",
-    "/static/css/dashboard.css?v=64",
-    "/static/js/dashboard.js?v=55",
+    "/static/css/dashboard.css?v=66",
+    "/static/js/dashboard.js?v=67",
     "/app-assets/pwa.css",
     "/app-assets/pwa.js",
     "/app-assets/offline.html",

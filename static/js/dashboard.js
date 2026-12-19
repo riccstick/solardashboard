@@ -1,4 +1,5 @@
 const MIN_ACTIVE_POWER_W = 15;
+const WATTPILOT_MODES = ["Eco", "Standard"];
 const PREHEAT_DELAY_MS = 5000;
 const PREHEAT_MAX_LAG_MS = 1000;
 const PREHEAT_REQUEST_TIMEOUT_MS = 40000;
@@ -18,6 +19,10 @@ let hasPowerReadings = false;
 let hasEnergyTotals = false;
 let nextDataPoll = 0;
 let lastHandledDataPoll = 0;
+let latestWattpilot;
+let wattpilotInFlight = false;
+let wattpilotRefreshAfter = 0;
+let wattpilotModeError = null;
 let preheatReady = false;
 let preheatVerificationRequired = false;
 let preheatInFlight = false;
@@ -84,15 +89,74 @@ function renderEnergyTotals(data) {
     setEnergyStatus(data.history_stale || data.stale);
 }
 
-function updateWattpilot(wattpilot) {
+function renderWattpilotMode() {
+    const connected = latestWattpilot?.connected;
+    const mode = connected ? latestWattpilot.mode : null;
+    const pending = wattpilotInFlight || latestWattpilot?.mode_pending;
+    const showLabel = connected && !WATTPILOT_MODES.includes(mode);
+    const toggle = document.getElementById("wattpilot-toggle");
+    toggle.hidden = Boolean(showLabel);
+    toggle.title = connected && !latestWattpilot.mode_allowed ? "Mode changes require the local dashboard" : "";
+    document.getElementById("wattpilot-mode-label").hidden = !showLabel;
+    setText("wattpilot-mode-label", mode || "Unknown");
+    const canSwitch = connected && latestWattpilot.mode_allowed && !showLabel && !pending;
+    for (const option of WATTPILOT_MODES) {
+        const button = document.getElementById(`wattpilot-${option.toLowerCase()}`);
+        button.setAttribute("aria-pressed", mode === option);
+        button.disabled = !canSwitch || mode === option;
+    }
+    setText("wattpilot-mode-status", !connected ? "" : pending ? "Switching…" : wattpilotModeError?.message ?? "");
+}
+
+async function switchWattpilotMode(mode) {
+    if (!WATTPILOT_MODES.includes(mode) || document.getElementById(`wattpilot-${mode.toLowerCase()}`).disabled) return;
+    wattpilotInFlight = true;
+    wattpilotModeError = null;
+    renderWattpilotMode();
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 10000);
+    try {
+        const response = await fetch("/wattpilot/mode", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode }),
+            signal: controller.signal,
+        });
+        // A conflict is transient. The next poll reports pending changes or a read-only mode.
+        // A 503 means nothing was sent. Live telemetry already shows charger availability.
+        if (!response.ok && response.status !== 409 && response.status !== 503) {
+            const message = (await response.json()).message || "Mode not confirmed";
+            wattpilotModeError = { target: mode, message };
+        }
+    } catch {
+        wattpilotModeError = { target: mode, message: "Mode not confirmed" };
+    } finally {
+        window.clearTimeout(timer);
+        // Only a poll started after the command can re-enable the toggle.
+        wattpilotRefreshAfter = nextDataPoll;
+        updateData();
+    }
+}
+
+function updateWattpilot(wattpilot, poll) {
     const wattpilotConfigured = Boolean(wattpilot?.configured);
     const wattpilotConnected = wattpilotConfigured && wattpilot.connected;
     const wattpilotPower = numberFromPower(wattpilot?.power_w);
     const charging = wattpilotConnected && wattpilot.status === "Charging"
         && wattpilotPower >= MIN_ACTIVE_POWER_W;
     document.getElementById("wattpilot-energy-card").hidden = !wattpilotConfigured;
+    if (poll > wattpilotRefreshAfter) {
+        if (wattpilotConnected && wattpilot.mode === wattpilotModeError?.target) {
+            wattpilotModeError = null;
+        }
+        if (wattpilotRefreshAfter) {
+            wattpilotInFlight = false;
+            wattpilotRefreshAfter = 0;
+        }
+        latestWattpilot = wattpilotConfigured ? wattpilot : null;
+        renderWattpilotMode();
+    }
     if (wattpilotConfigured) {
-        setText("wattpilot-mode", wattpilotConnected ? wattpilot.mode || "" : "");
         setText("wattpilot-status", wattpilotConnected
             ? wattpilot.status || "Connected" : "Wattpilot unavailable");
         setText("wattpilot-energy-today", formatEnergy(wattpilot.energy_today_kwh));
@@ -360,16 +424,16 @@ function updateDeviceNotice(message) {
     if (!anyDevice) setText("devices-empty", message);
 }
 
-function markCarReadingsStale({ keepPolestar = false } = {}) {
-    if (!keepPolestar) updatePreheatControl(null);
-    for (const [card, status] of [
-        ["wattpilot-energy-card", "wattpilot-status"],
-        ["polestar-card", "polestar-card-status"],
-    ]) {
-        if (keepPolestar && card === "polestar-card") continue;
-        if (!document.getElementById(card).hidden) {
-            setText(status, "Last readings · live status unavailable");
-        }
+function markCarReadingsStale({ polestar, wattpilot } = {}) {
+    const stale = "Last readings · live status unavailable";
+    if (!wattpilot) {
+        latestWattpilot = null;
+        renderWattpilotMode();
+        if (!document.getElementById("wattpilot-energy-card").hidden) setText("wattpilot-status", stale);
+    }
+    if (!polestar) {
+        updatePreheatControl(null);
+        if (!document.getElementById("polestar-card").hidden) setText("polestar-card-status", stale);
     }
 }
 
@@ -607,8 +671,9 @@ async function updateData() {
             setEnergyStatus(true);
             setText("power-status", hasPowerReadings
                 ? "Inverter unavailable · showing last readings" : "Inverter unavailable");
-            markCarReadingsStale({ keepPolestar: Boolean(data.polestar) });
+            markCarReadingsStale(data);
             if (data.polestar) updatePolestar(data.polestar, poll);
+            if (data.wattpilot) updateWattpilot(data.wattpilot, poll);
             updateDeviceNotice("Device readings unavailable");
             return;
         }
@@ -616,7 +681,7 @@ async function updateData() {
         document.getElementById("simulation-badge").hidden = !data.simulation;
         setText("simulation-badge", data.simulation_scenario || "Simulation");
         updatePolestar(data.polestar, poll);
-        const carPower = updateWattpilot(data.wattpilot);
+        const carPower = updateWattpilot(data.wattpilot, poll);
         if (!data.stale || !hasPowerReadings) {
             // Fronius may be stale while device telemetry is still arriving.
             updatePowerReadings(data, data.stale ? null : carPower);
@@ -650,6 +715,10 @@ async function updateData() {
 }
 
 window.addEventListener("DOMContentLoaded", () => {
+    for (const mode of WATTPILOT_MODES) {
+        document.getElementById(`wattpilot-${mode.toLowerCase()}`)
+            .addEventListener("click", () => switchWattpilotMode(mode));
+    }
     document.getElementById("polestar-preheat-button").addEventListener("click", togglePolestarPreheat);
     document.addEventListener("keydown", handlePreheatShortcut);
     document.addEventListener("visibilitychange", cancelPreheatIfHidden);

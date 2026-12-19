@@ -4,6 +4,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -55,6 +56,11 @@ ENERGY_SUMMARY_KEYS = ("rolling_24h", "rolling_7d", "rolling_30d")
 SOLAR_BUCKETS_PER_HOUR = 12
 
 
+def wattpilot_bucket_start(moment, zone=SITE_TIMEZONE):
+    utc = as_utc(moment, zone)
+    return utc.replace(minute=(utc.minute // 5) * 5, second=0, microsecond=0)
+
+
 class EnergyDatabase:
     """Persist daily energy totals and Wattpilot charging sessions in SQLite."""
 
@@ -65,8 +71,8 @@ class EnergyDatabase:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
-    def connect(self):
-        connection = sqlite3.connect(self.path, timeout=10)
+    def connect(self, *, timeout=10):
+        connection = sqlite3.connect(self.path, timeout=timeout)
         connection.row_factory = sqlite3.Row
         return connection
 
@@ -266,7 +272,7 @@ class EnergyDatabase:
         return summaries
 
     def record_charging(self, snapshot, now):
-        with self.connect() as connection:
+        with self.connect(timeout=0.5) as connection:
             session = connection.execute(
                 "SELECT id FROM charging_sessions WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1"
             ).fetchone()
@@ -299,9 +305,8 @@ class EnergyDatabase:
             ))
 
     def add_wattpilot_energy(self, energy_wh, now):
-        now = as_utc(now, self.site_zone)
-        bucket = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
-        with self.connect() as connection:
+        bucket = wattpilot_bucket_start(now, self.site_zone)
+        with self.connect(timeout=0.5) as connection:
             connection.execute("""
                 INSERT INTO wattpilot_energy_intervals (bucket_start, energy_wh)
                 VALUES (?, ?)
@@ -466,18 +471,24 @@ def viessmann_hourly_profile(hours, *, min_solar_buckets=1):
 
 
 class WattpilotMonitor:
-    """Keep an optional, read-only Wattpilot connection alive in the background."""
+    """Share one local Wattpilot connection between telemetry and mode changes."""
 
     CAR_STATES = {1: "Not connected", 2: "Charging", 3: "Ready", 4: "Complete"}
     MODES = {3: "Standard", 4: "Eco", 5: "Next trip"}
+    MODE_TIMEOUT = 6
 
     def __init__(self, host, password, database):
         self.host = host
         self.password = password
         self.database = database
         self.lock = threading.Lock()
+        self.connection = None
+        self.mode_pending = False
         self.last_energy_sample_at = None
         self.last_power_w = 0
+        self.pending_energy_wh = {}
+        self.pending_sessions = deque()
+        self.history_stale = False
         self.data = {"configured": bool(host and password), "connected": False}
         if self.data["configured"]:
             threading.Thread(target=self._run, name="wattpilot-monitor", daemon=True).start()
@@ -507,10 +518,13 @@ class WattpilotMonitor:
                         )), 1),
                     }
                     with self.lock:
+                        self.connection = (asyncio.get_running_loop(), charger)
                         self.data = snapshot
-                    now = datetime.now(UTC)
-                    self._record_energy(snapshot, now)
-                    self.database.record_charging(snapshot, now.astimezone().replace(tzinfo=None))
+                    # Keep SQLite lock waits off the WebSocket loop. Mode confirmations
+                    # can update self.data while the worker records this sample.
+                    recorded = await asyncio.to_thread(self._record_history, snapshot.copy(), datetime.now(UTC))
+                    with self.lock:
+                        self.history_stale = not recorded
                     await asyncio.sleep(1)
             except Exception as error:
                 with self.lock:
@@ -520,27 +534,128 @@ class WattpilotMonitor:
                         "error": str(error),
                     }
             finally:
+                with self.lock:
+                    self.connection = None
+                    self.data["connected"] = False
                 try:
                     await charger.disconnect()
                 except Exception:
                     pass
             await asyncio.sleep(10)
 
-    def _record_energy(self, snapshot, now):
+    def request_mode(self, mode):
+        from wattpilot_api.models import LoadMode
+
+        target = {"Eco": LoadMode.ECO, "Standard": LoadMode.DEFAULT}[mode]
+        with self.lock:
+            if not self.connection or not self.data["connected"]:
+                return "Wattpilot unavailable.", 503
+            if self.mode_pending:
+                return "Mode change already in progress.", 409
+            loop, charger = self.connection
+            self.mode_pending = True
+
+        # The WebSocket belongs to the monitor loop, not the Flask request thread.
+        deadline = time.monotonic() + self.MODE_TIMEOUT
+        try:
+            future = asyncio.run_coroutine_threadsafe(self._change_mode(charger, target, deadline), loop)
+            try:
+                return future.result(timeout=self.MODE_TIMEOUT + 1)
+            except TimeoutError:
+                future.cancel()
+                return "Wattpilot mode not confirmed.", 504
+        except Exception:
+            return "Could not change Wattpilot mode.", 502
+        finally:
+            with self.lock:
+                self.mode_pending = False
+
+    async def _change_mode(self, charger, target, deadline):
+        from wattpilot_api.exceptions import ConnectionError as WattpilotConnectionError
+        from websockets.exceptions import ConnectionClosed
+
+        # Never replay a queued command after a disconnect or a stalled loop.
+        if not self.connection or self.connection[1] is not charger or not charger.connected:
+            return "Wattpilot unavailable.", 503
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "Wattpilot mode change expired.", 504
+        if charger.mode not in (3, 4):
+            return "Current mode cannot be switched here.", 409
+        async with asyncio.timeout(remaining):
+            if charger.mode != target:
+                try:
+                    await charger.set_mode(target)
+                except (OSError, WattpilotConnectionError, ConnectionClosed):
+                    # Delivery is uncertain. Let the next live reading resolve it without resending.
+                    return "Wattpilot mode not confirmed.", 504
+            # set_mode only sends the command. Wait for the charger's reported mode.
+            while charger.connected and charger.mode != target:
+                await asyncio.sleep(0.1)
+            with self.lock:
+                if not self.connection or self.connection[1] is not charger or not charger.connected:
+                    # The charger may have applied the command before disconnecting.
+                    return "Wattpilot mode not confirmed.", 504
+                self.data["mode"] = self.MODES[charger.mode]
+            return "Mode confirmed.", 200
+
+    def _record_history(self, snapshot, now):
+        self._queue_energy(snapshot, now)
+        self._queue_session(snapshot, now.astimezone().replace(tzinfo=None))
+        # A successful database call commits one item. Never replay that item if
+        # another write fails, and let either queue drain independently.
+        try:
+            for bucket in list(self.pending_energy_wh):
+                self.database.add_wattpilot_energy(self.pending_energy_wh[bucket], bucket)
+                del self.pending_energy_wh[bucket]
+        except sqlite3.Error:
+            pass
+        try:
+            while self.pending_sessions:
+                self.database.record_charging(*self.pending_sessions[0])
+                self.pending_sessions.popleft()
+        except sqlite3.Error:
+            pass
+        return not self.pending_energy_wh and not self.pending_sessions
+
+    def _queue_session(self, snapshot, local_time):
+        # Compact consecutive readings without moving a session's start or stop.
+        if self.pending_sessions:
+            previous, _ = self.pending_sessions[-1]
+            charging = snapshot.get("status") == "Charging"
+            if charging == (previous.get("status") == "Charging"):
+                if charging:
+                    for field in ("power_w", "session_energy_kwh"):
+                        previous[field] = max(previous.get(field, 0), snapshot.get(field, 0))
+                    if snapshot.get("mode") is not None:
+                        previous["mode"] = snapshot["mode"]
+                return
+        self.pending_sessions.append((snapshot.copy(), local_time))
+
+    def _queue_energy(self, snapshot, now):
         power_w = snapshot["power_w"] if snapshot.get("status") == "Charging" else 0
-        if self.last_energy_sample_at is not None:
-            elapsed = (now - self.last_energy_sample_at).total_seconds()
-            if 0 < elapsed <= 10:
-                energy_wh = ((self.last_power_w + power_w) / 2) * elapsed / 3600
-                if energy_wh > 0:
-                    self.database.add_wattpilot_energy(energy_wh, now)
+        previous_at, previous_w = self.last_energy_sample_at, self.last_power_w
+        # Advance even if the write fails so the next interval uses adjacent readings.
         self.last_energy_sample_at = now
         self.last_power_w = power_w
+        if previous_at is not None:
+            elapsed = (now - previous_at).total_seconds()
+            if 0 < elapsed <= 10:
+                energy_wh = ((previous_w + power_w) / 2) * elapsed / 3600
+                if energy_wh > 0:
+                    bucket = wattpilot_bucket_start(now)
+                    self.pending_energy_wh[bucket] = self.pending_energy_wh.get(bucket, 0) + energy_wh
 
     def snapshot(self):
         with self.lock:
-            snapshot = dict(self.data)
-        snapshot.update(self.database.wattpilot_energy_summary())
+            snapshot = dict(self.data, mode_pending=self.mode_pending)
+            if self.history_stale:
+                snapshot["history_stale"] = True
+        try:
+            snapshot.update(self.database.wattpilot_energy_summary())
+        except sqlite3.Error:
+            # Missing totals render as unavailable without hiding live device readings.
+            snapshot["history_stale"] = True
         return snapshot
 
 
@@ -1301,12 +1416,11 @@ def data():
         d["viessmann"] = viessmann.snapshot()
         if polestar is not None:
             d["polestar"] = {**polestar.snapshot(), "preheat_allowed": polestar_preheat_allowed()}
+        if wattpilot is not None:
+            d["wattpilot"] = {**wattpilot.snapshot(), "mode_allowed": local_controls_allowed()}
 
     if "error" in d:
         return jsonify(d)
-
-    if not SIMULATION_MODE:
-        d["wattpilot"] = wattpilot.snapshot()
 
     # Keep signed watt values for flow direction and formatted values for
     # compatibility with existing clients.
@@ -1317,9 +1431,9 @@ def data():
     return jsonify(d)
 
 
-def polestar_preheat_allowed():
-    return (POLESTAR_PREHEAT_ENABLED and not SIMULATION_MODE
-            and app.config.get("POLESTAR_PREHEAT_LOOPBACK_BIND", False)
+def local_controls_allowed():
+    return (not SIMULATION_MODE
+            and app.config.get("LOCAL_CONTROLS_LOOPBACK_BIND", False)
             and request.remote_addr in {"127.0.0.1", "::1"}
             and urlsplit(request.host_url).hostname in LOOPBACK_HOSTS
             and not any(
@@ -1329,15 +1443,33 @@ def polestar_preheat_allowed():
             ))
 
 
-def polestar_preheat_request_allowed():
-    return polestar_preheat_allowed() and request.headers.get("Origin") == request.host_url.rstrip("/")
+def polestar_preheat_allowed():
+    return POLESTAR_PREHEAT_ENABLED and local_controls_allowed()
+
+
+def local_control_request_allowed():
+    return local_controls_allowed() and request.headers.get("Origin") == request.host_url.rstrip("/")
+
+
+@app.post("/wattpilot/mode")
+def wattpilot_mode():
+    if not local_control_request_allowed():
+        return jsonify(message="Mode changes require the local dashboard."), 403
+    body = request.get_json(silent=True)
+    mode = body.get("mode") if isinstance(body, dict) else None
+    if mode not in ("Eco", "Standard"):
+        return jsonify(message="Choose Eco or Standard."), 400
+    if wattpilot is None:
+        return jsonify(message="Wattpilot unavailable."), 503
+    message, status = wattpilot.request_mode(mode)
+    return jsonify(message=message), status
 
 
 @app.post("/polestar/preheat")
 def polestar_preheat():
     # Loopback plus a literal local host blocks remote clients and DNS rebinding.
     # Browsers must also send the same Origin before any vehicle command can run.
-    if not polestar_preheat_request_allowed():
+    if not POLESTAR_PREHEAT_ENABLED or not local_control_request_allowed():
         return jsonify(message="Preheat is only available from the enabled local dashboard."), 403
     if polestar is None:
         return jsonify(message="Polestar is not configured."), 503
@@ -1457,7 +1589,7 @@ def heating():
 if __name__ == "__main__":
     host = os.environ.get("HOST", "127.0.0.1")
     # External WSGI servers do not establish this local-only trust boundary.
-    app.config["POLESTAR_PREHEAT_LOOPBACK_BIND"] = host in LOOPBACK_HOSTS
+    app.config["LOCAL_CONTROLS_LOOPBACK_BIND"] = host in LOOPBACK_HOSTS
     app.run(
         host=host,
         port=int(os.environ.get("PORT", "8000")),
