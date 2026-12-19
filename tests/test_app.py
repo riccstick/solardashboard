@@ -316,6 +316,15 @@ class NightChargingPreviewTests(unittest.TestCase):
         self.assertEqual(self.observe(four + timedelta(seconds=2), "Complete", 0), "Normal operation")
         self.assertEqual(self.observe(four + timedelta(seconds=3)), "Normal operation")
 
+    def test_conflicts_do_not_end_or_indefinitely_extend_overnight_charge(self):
+        four = self.midnight + timedelta(hours=4)
+        self.observe(four - timedelta(seconds=1))
+        self.assertEqual(self.observe(four, power=0), "No recommendation")
+        self.assertEqual(self.observe(four + timedelta(seconds=1)), "Block discharge")
+        for seconds in (3, 8, 11):
+            self.assertEqual(self.observe(four + timedelta(seconds=seconds), power=None), "No recommendation")
+        self.assertEqual(self.observe(four + timedelta(seconds=12)), "Normal operation")
+
     def test_disconnected_stale_or_conflicting_readings_do_not_recommend_charging(self):
         now = self.midnight + timedelta(hours=2)
         for status, watts in (("Unknown", 0), ("Charging", 0), ("Ready", 500), ("Ready", None)):
@@ -419,6 +428,34 @@ class WattpilotModeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.monitor.snapshot()["mode_pending"])
                 self.assertEqual(self.monitor.snapshot()["mode"], "Eco")
                 self.charger.set_mode.assert_awaited_once_with(LoadMode.DEFAULT)
+
+    async def test_only_websocket_power_updates_refresh_night_telemetry(self):
+        start = datetime(2026, 12, 19, 1, tzinfo=UTC)
+        self.charger.configure_mock(
+            connect=AsyncMock(), disconnect=AsyncMock(), car_connected=2, power=3.6,
+            energy_counter_since_start=0, energy_counter_total=0, amps1=16, amps2=0, amps3=0,
+        )
+        actions = []
+
+        async def sample(delay):
+            self.assertEqual(delay, 1)
+            data = {"wattpilot": self.monitor.telemetry()}
+            actions.append(dashboard.night_charging.preview(data, clock.now.return_value)["action"])
+            if len(actions) == 4:
+                raise asyncio.CancelledError
+            seconds, name = [(0, "nrg"), (11, "lmo"), (12, "nrg")][len(actions) - 1]
+            clock.now.return_value = start + timedelta(seconds=seconds)
+            callback = self.charger.on_property_change.call_args.args[0]
+            callback(name, None)
+
+        with (patch("wattpilot_api.Wattpilot", return_value=self.charger),
+              patch("app.datetime") as clock,
+              patch("app.asyncio.sleep", side_effect=sample),
+              self.assertRaises(asyncio.CancelledError)):
+            clock.now.return_value = start
+            await self.monitor._connection_loop()
+        self.assertEqual(actions, ["No recommendation", "Hold home battery",
+                                   "No recommendation", "Hold home battery"])
 
     async def test_history_write_errors_do_not_disconnect_the_live_charger(self):
         self.charger.configure_mock(
@@ -1155,7 +1192,7 @@ class NightRecordingTests(unittest.TestCase):
 
         with (patch.object(dashboard, "fetch_data", side_effect=[self.solar, {"error": "offline"}]),
               patch.object(dashboard, "database", self.db),
-              patch("app.datetime") as clock,
+              patch("app.datetime", wraps=datetime) as clock,
               patch.object(dashboard.time, "sleep", side_effect=advance_minute)):
             clock.now.return_value = self.start
             with self.assertRaises(StopIteration):
@@ -1182,6 +1219,31 @@ class NightRecordingTests(unittest.TestCase):
         first, last = self.samples()
         self.assertEqual(first["grid_import_w"], 11000)
         self.assertEqual(last["sample_at"], int(end.timestamp()) - 60)
+
+    def test_locked_minutes_keep_original_readings_and_flush_once(self):
+        later = self.start + timedelta(minutes=1)
+        with patch.object(self.db, "connect", side_effect=sqlite3.OperationalError("locked")):
+            self.monitor._record_night(self.solar, self.start)
+            self.monitor._record_night({"error": "offline"}, self.start + timedelta(seconds=30))
+            self.charger.data.update(status="Ready", power_w=0, observed_at=later.timestamp())
+            self.monitor._record_night({**self.solar, "soc": 55}, later)
+        self.monitor._record_night({"error": "offline"}, later + timedelta(seconds=2))
+        self.assertFalse(self.monitor.pending_night_samples)
+        first, second = self.samples()
+        self.assertEqual((first["sample_at"], first["home_soc"], first["car_w"], first["action"]),
+                         (int(self.start.timestamp()), 42, 7200, "Hold home battery"))
+        self.assertEqual((second["sample_at"], second["home_soc"], second["car_w"], second["action"]),
+                         (int(later.timestamp()), 55, 0, "Allow scheduled charging"))
+
+    def test_recovery_after_cutoff_only_saves_samples_inside_trial(self):
+        self.monitor._record_night(self.solar, self.start)
+        end = self.start + timedelta(days=5)
+        with patch.object(self.db, "connect", side_effect=sqlite3.OperationalError("locked")):
+            self.monitor._record_night(self.solar, end - timedelta(minutes=1))
+        self.monitor._record_night(self.solar, end)
+        self.assertIn("complete", self.monitor.night_recording)
+        self.assertEqual([row["sample_at"] for row in self.samples()],
+                         [int(self.start.timestamp()), int(end.timestamp()) - 60])
 
     def test_missing_power_is_not_zero_or_idle(self):
         self.charger.data.update(status="Ready", power_w=0, power_available=False)

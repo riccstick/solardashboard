@@ -25,13 +25,20 @@ def fresh(charger, now):
 
 def track_session(previous, reading, local_time):
     """Track continuous overnight charging even when the dashboard is closed."""
-    reading["observed_at"] = local_time.timestamp()
-    reading["overnight"] = car_state(reading) == "charging" and (
-        local_time.hour < 4 or (
-            previous.get("connected", False) and previous.get("overnight", False)
-            and fresh(previous, local_time)
-        )
+    stamp = local_time.timestamp()
+    reading["observed_at"] = stamp
+    state = car_state(reading)
+    last_charge = previous.get("overnight_charge_at")
+    continuing = (
+        previous.get("connected") and last_charge is not None
+        and 0 <= stamp - last_charge <= MAX_SAMPLE_AGE
     )
+    # Conflicting samples cannot extend the grace period or authorize a decision.
+    if state == "charging" and (local_time.hour < 4 or continuing):
+        reading["overnight_charge_at"] = stamp
+    elif state == "unknown" and reading.get("connected") and continuing:
+        reading["overnight_charge_at"] = last_charge
+    reading["overnight"] = "overnight_charge_at" in reading
 
 
 def decision(hour, state, overnight=False):

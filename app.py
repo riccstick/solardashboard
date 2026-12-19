@@ -57,6 +57,7 @@ SITE_TIMEZONE = site_timezone(os.environ.get("SITE_TIMEZONE"))
 WATTPILOT_LEGACY_ZONE = site_timezone(os.environ.get("WATTPILOT_LEGACY_TIMEZONE"))
 ENERGY_SUMMARY_KEYS = ("rolling_24h", "rolling_7d", "rolling_30d")
 SOLAR_BUCKETS_PER_HOUR = 12
+NIGHT_TRIAL_SECONDS = 5 * 86400
 
 
 def wattpilot_bucket_start(moment, zone=SITE_TIMEZONE):
@@ -370,24 +371,18 @@ class EnergyDatabase:
                     car_soc=COALESCE(excluded.car_soc, car_soc)
             """, (int(minute.timestamp()), battery_w, home_soc, car_soc))
 
-    def record_night_sample(self, minute, solar, charger, recommendation):
+    def record_night_samples(self, samples):
         """Keep five days from the first UTC minute, including across restarts."""
-        stamp = int(minute.timestamp())
-        grid = solar.get("p_grid") if solar.get("grid_available") else None
-        battery = solar.get("p_batt") if solar.get("battery_power_available") else None
         with self.connect(timeout=0.5) as connection:
             first = connection.execute("SELECT MIN(sample_at) FROM night_charging_samples").fetchone()[0]
-            if first is not None and stamp >= first + 5 * 86400:
-                return False
-            connection.execute("""
+            end = (first if first is not None else samples[0][0]) + NIGHT_TRIAL_SECONDS
+            connection.executemany("""
                 INSERT INTO night_charging_samples
                     (sample_at, grid_import_w, battery_w, home_soc, car_w, car_status, action, reason)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(sample_at) DO NOTHING
-            """, (stamp, max(0, grid) if grid is not None else None, battery, solar.get("soc"),
-                  charger.get("power_w"), charger.get("status"),
-                  recommendation["action"], recommendation["reason"]))
-        return True
+            """, (row for row in samples if row[0] < end))
+        return end
 
     def power_history(self, now=None):
         with self.connect(timeout=1) as connection:
@@ -555,8 +550,18 @@ class WattpilotMonitor:
         from wattpilot_api import Wattpilot
 
         while True:
-            charger = Wattpilot(self.host, self.password, connect_timeout=8, init_timeout=8)
+            charger = Wattpilot(self.host, self.password, connect_timeout=8, init_timeout=8,
+                                auto_reconnect=False)
+            power_observed_at = None
+
+            def observe_power(name, value):
+                nonlocal power_observed_at
+                # Only nrg carries measured power. Polls and mode updates read cached values.
+                if name == "nrg":
+                    power_observed_at = datetime.now(SITE_TIMEZONE)
+
             try:
+                charger.on_property_change(observe_power)
                 await charger.connect()
                 while charger.connected:
                     power = numeric(charger.power)
@@ -576,7 +581,8 @@ class WattpilotMonitor:
                     }
                     now = datetime.now(UTC)
                     with self.lock:
-                        night_charging.track_session(self.data, snapshot, now.astimezone(SITE_TIMEZONE))
+                        if power_observed_at is not None:
+                            night_charging.track_session(self.data, snapshot, power_observed_at)
                         self.connection = (asyncio.get_running_loop(), charger)
                         self.data = snapshot
                     # Keep SQLite lock waits off the WebSocket loop. Mode confirmations
@@ -1328,6 +1334,7 @@ class SolarMonitor:
         self.tracker = tracker
         self.charger = charger
         self.last_night_minute = None
+        self.pending_night_samples = []
         self.night_recording = None
         self.interval = interval
         self.lock = threading.Lock()
@@ -1348,15 +1355,14 @@ class SolarMonitor:
         except sqlite3.Error:
             pass
 
-    def _record_night(self, solar, now):
-        minute = now.replace(second=0, microsecond=0)
-        if self.charger is None or minute == self.last_night_minute:
+    def _queue_night_sample(self, solar, now, stamp):
+        # Bound the queue even if SQLite stays unavailable for the whole trial.
+        if self.pending_night_samples and stamp >= self.pending_night_samples[0][0] + NIGHT_TRIAL_SECONDS:
             return
         charger = self.charger.telemetry()
         local = now.astimezone(self.tracker.database.site_zone)
         recommendation = night_charging.preview({**solar, "wattpilot": charger}, local)
         if recommendation is None:
-            self.last_night_minute = minute
             return
         # Never persist dashboard fallbacks as measured watts or SOC.
         if "error" in solar or solar.get("stale"):
@@ -1365,13 +1371,31 @@ class SolarMonitor:
             charger = {}
         elif not charger.get("power_available", True):
             charger["power_w"] = None
+        grid = solar.get("p_grid") if solar.get("grid_available") else None
+        battery = solar.get("p_batt") if solar.get("battery_power_available") else None
+        self.pending_night_samples.append((
+            stamp, max(0, grid) if grid is not None else None, battery, solar.get("soc"),
+            charger.get("power_w"), charger.get("status"), recommendation["action"], recommendation["reason"],
+        ))
+
+    def _record_night(self, solar, now):
+        if self.charger is None:
+            return
+        stamp = int(now.replace(second=0, microsecond=0).timestamp())
+        if stamp != self.last_night_minute:
+            self._queue_night_sample(solar, now, stamp)
+            self.last_night_minute = stamp
+        if not self.pending_night_samples:
+            return
         try:
-            recording = self.tracker.database.record_night_sample(minute, solar, charger, recommendation)
+            end = self.tracker.database.record_night_samples(self.pending_night_samples)
         except sqlite3.Error:
             self.night_recording = "Recording failed. Retrying."
             return
-        self.last_night_minute = minute
-        if recording:
+        last = self.pending_night_samples[-1][0]
+        self.pending_night_samples.clear()
+        if stamp < end:
+            local = datetime.fromtimestamp(last, self.tracker.database.site_zone)
             self.night_recording = f"Last sample: {local:%Y-%m-%d %H:%M} (site time)."
         else:
             self.night_recording = "Five-day recording complete."

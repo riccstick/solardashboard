@@ -69,15 +69,19 @@ preview nor the examples send commands or change the Fronius schedule.
   battery charging and discharging. When idle, it leaves the schedule in place.
 - From 04:00, it proposes blocking discharge only for a continuing overnight
   session. New daytime sessions leave the inverter in normal operation.
-- The live monitor tracks continuity even with the browser closed. A restart,
-  disconnect or gap over ten seconds breaks continuity. Missing or conflicting
-  readings give no recommendation. The preview does not enforce a grid limit.
+- Only incoming Wattpilot power measurements refresh the ten-second freshness
+  window. Missing or conflicting readings give no recommendation. An overnight
+  session can resume within ten seconds of the last confirmed charge. Confirmed
+  idle, a disconnect or a restart ends continuity. The preview does not enforce
+  a grid limit.
 
 With Wattpilot configured, the live server records a five-day trial automatically.
 Expand **Night charging** to check that **Last sample** advances every minute.
 The browser can stay closed. Simulation and example scenarios never write samples.
 The trial runs for 120 hours from the first recorded minute. Restarting the
 server does not reset the window, fill gaps or delete the recorded data.
+During SQLite write failures, the server queues the original minute samples in
+memory and retries them together. Restarting before recovery loses pending samples.
 
 SQLite table `night_charging_samples` stores one snapshot per minute, all day:
 `sample_at` (Unix seconds, UTC minute), `grid_import_w` (zero during export),
