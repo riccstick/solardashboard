@@ -60,6 +60,31 @@ Mode changes require `uv run python app.py` with `HOST=127.0.0.1`. Open the
 dashboard through `localhost` or `127.0.0.1`, directly or through the SSH
 tunnel below. Simulation and remote views are read-only.
 
+**Night charging · Preview only** compares the current Wattpilot state with
+an assumed daily 00:00–04:00 minimum battery charge of 3.75 kW in site time.
+Expand the panel to try examples without changing live readings. Neither the
+preview nor the examples send commands or change the Fronius schedule.
+
+- While the car charges overnight, the preview proposes blocking both home
+  battery charging and discharging. When idle, it leaves the schedule in place.
+- From 04:00, it proposes blocking discharge only for a continuing overnight
+  session. New daytime sessions leave the inverter in normal operation.
+- The live monitor tracks continuity even with the browser closed. A restart,
+  disconnect or gap over ten seconds breaks continuity. Missing or conflicting
+  readings give no recommendation. The preview does not enforce a grid limit.
+
+With Wattpilot configured, the live server records a five-day trial automatically.
+Expand **Night charging** to check that **Last sample** advances every minute.
+The browser can stay closed. Simulation and example scenarios never write samples.
+The trial runs for 120 hours from the first recorded minute. Restarting the
+server does not reset the window, fill gaps or delete the recorded data.
+
+SQLite table `night_charging_samples` stores one snapshot per minute, all day:
+`sample_at` (Unix seconds, UTC minute), `grid_import_w` (zero during export),
+`battery_w` (positive discharging, negative charging), `home_soc` (%), `car_w`,
+`car_status`, and the proposed `action` and `reason`. Missing readings are NULL.
+Use integrated energy intervals, not point samples, to calculate average demand.
+
 Daily solar totals and Wattpilot charging sessions are stored in the SQLite
 database at `instance/solar_dashboard.db`. Collection runs in the background as
 long as the application is running; the browser does not need to remain open.

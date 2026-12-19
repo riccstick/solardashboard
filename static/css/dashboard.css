@@ -442,6 +442,26 @@ body {
 .viessmann-connect { color: var(--heat); }
 .dashboard-link { color: var(--cool); font-size: 0.87rem; text-underline-offset: 3px; }
 
+.night-preview {
+    margin-top: var(--panel-gap);
+    padding-block: 10px;
+    font-size: 0.9375rem;
+}
+.night-preview summary { cursor: pointer; font-weight: 600; }
+.night-preview .simulation-badge { margin-inline: 6px; white-space: nowrap; }
+#night-decision { color: var(--cool); font-weight: 500; }
+#night-reason { margin: 12px 0 4px; }
+.night-example {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+}
+#night-scenario { max-width: 100%; }
+#night-result { flex: 1 1 300px; }
 .energy-totals { margin-top: var(--panel-gap); }
 .energy-totals .section-header { margin-bottom: 6px; }
 .energy-totals > .supporting-text { margin-top: 10px; }

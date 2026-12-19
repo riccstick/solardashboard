@@ -736,6 +736,19 @@ function updatePowerReadings(data, carPower) {
     });
 }
 
+function updateNightPreview(preview, recording) {
+    document.getElementById("night-preview").hidden = !preview;
+    if (!preview) return;
+    setText("night-decision", `${preview.time} · ${preview.action}`);
+    setText("night-reason", preview.reason);
+    document.getElementById("night-recording").hidden = !recording;
+    if (recording) setText("night-recording", recording);
+}
+
+function showNightScenario() {
+    setText("night-result", document.getElementById("night-scenario").value);
+}
+
 function updateClock() {
     const now = new Date();
     setText("clock-time", now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
@@ -757,6 +770,7 @@ async function updateData() {
         }
         lastHandledDataPoll = poll;
         receivedData = true;
+        updateNightPreview(data.night_preview, data.night_recording);
         latestViessmann = data.viessmann;
         updateViessmann(latestViessmann);
         if (data.error) {
@@ -790,6 +804,7 @@ async function updateData() {
         if (poll < lastHandledDataPoll) return;
         lastHandledDataPoll = poll;
         if (!receivedData) {
+            updateNightPreview(null);
             setFlowLive(false);
             setBatteryReadingsStale(true);
             setEnergyStatus(true);
@@ -810,6 +825,8 @@ async function updateData() {
 
 window.addEventListener("DOMContentLoaded", () => {
     bindDeviceToggles();
+    document.getElementById("night-scenario").addEventListener("change", showNightScenario);
+    showNightScenario();
     document.getElementById("polestar-preheat-button").addEventListener("click", togglePolestarPreheat);
     document.addEventListener("keydown", handleDashboardShortcut);
     document.addEventListener("visibilitychange", cancelPreheatIfHidden);

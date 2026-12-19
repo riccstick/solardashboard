@@ -15,6 +15,7 @@ import requests
 from dotenv import load_dotenv
 from flask import Flask, jsonify, redirect, render_template, request, send_from_directory, url_for
 
+import night_charging
 from polestar_preheat import start_climate_once
 from power_history import read_power_history, simulated_power_history
 from site_time import as_utc, hourly_bounds, site_timezone
@@ -121,6 +122,16 @@ class EnergyDatabase:
                     battery_w REAL,
                     home_soc REAL,
                     car_soc REAL
+                );
+                CREATE TABLE IF NOT EXISTS night_charging_samples (
+                    sample_at INTEGER PRIMARY KEY,
+                    grid_import_w REAL,
+                    battery_w REAL,
+                    home_soc REAL,
+                    car_w REAL,
+                    car_status TEXT,
+                    action TEXT NOT NULL,
+                    reason TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS viessmann_samples (
                     sample_at TEXT PRIMARY KEY,
@@ -359,6 +370,25 @@ class EnergyDatabase:
                     car_soc=COALESCE(excluded.car_soc, car_soc)
             """, (int(minute.timestamp()), battery_w, home_soc, car_soc))
 
+    def record_night_sample(self, minute, solar, charger, recommendation):
+        """Keep five days from the first UTC minute, including across restarts."""
+        stamp = int(minute.timestamp())
+        grid = solar.get("p_grid") if solar.get("grid_available") else None
+        battery = solar.get("p_batt") if solar.get("battery_power_available") else None
+        with self.connect(timeout=0.5) as connection:
+            first = connection.execute("SELECT MIN(sample_at) FROM night_charging_samples").fetchone()[0]
+            if first is not None and stamp >= first + 5 * 86400:
+                return False
+            connection.execute("""
+                INSERT INTO night_charging_samples
+                    (sample_at, grid_import_w, battery_w, home_soc, car_w, car_status, action, reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sample_at) DO NOTHING
+            """, (stamp, max(0, grid) if grid is not None else None, battery, solar.get("soc"),
+                  charger.get("power_w"), charger.get("status"),
+                  recommendation["action"], recommendation["reason"]))
+        return True
+
     def power_history(self, now=None):
         with self.connect(timeout=1) as connection:
             return read_power_history(connection, self.site_zone, now)
@@ -529,25 +559,29 @@ class WattpilotMonitor:
             try:
                 await charger.connect()
                 while charger.connected:
+                    power = numeric(charger.power)
                     snapshot = {
                         "configured": True,
                         "connected": True,
                         "name": charger.name or "Wattpilot",
                         "status": self.CAR_STATES.get(charger.car_connected, "Unknown"),
                         "mode": self.MODES.get(charger.mode, "Unknown"),
-                        "power_w": round(float(charger.power or 0) * 1000),
+                        "power_w": round((power or 0) * 1000),
+                        "power_available": power is not None,
                         "session_energy_kwh": round(float(charger.energy_counter_since_start or 0) / 1000, 3),
                         "total_energy_kwh": round(float(charger.energy_counter_total or 0) / 1000, 1),
                         "current_a": round(sum(float(value or 0) for value in (
                             charger.amps1, charger.amps2, charger.amps3
                         )), 1),
                     }
+                    now = datetime.now(UTC)
                     with self.lock:
+                        night_charging.track_session(self.data, snapshot, now.astimezone(SITE_TIMEZONE))
                         self.connection = (asyncio.get_running_loop(), charger)
                         self.data = snapshot
                     # Keep SQLite lock waits off the WebSocket loop. Mode confirmations
                     # can update self.data while the worker records this sample.
-                    recorded = await asyncio.to_thread(self._record_history, snapshot.copy(), datetime.now(UTC))
+                    recorded = await asyncio.to_thread(self._record_history, snapshot.copy(), now)
                     with self.lock:
                         self.history_stale = not recorded
                     await asyncio.sleep(1)
@@ -671,11 +705,15 @@ class WattpilotMonitor:
                     bucket = wattpilot_bucket_start(now)
                     self.pending_energy_wh[bucket] = self.pending_energy_wh.get(bucket, 0) + energy_wh
 
-    def snapshot(self):
+    def telemetry(self):
         with self.lock:
             snapshot = dict(self.data, mode_pending=self.mode_pending)
             if self.history_stale:
                 snapshot["history_stale"] = True
+        return snapshot
+
+    def snapshot(self):
+        snapshot = self.telemetry()
         try:
             snapshot.update(self.database.wattpilot_energy_summary())
         except sqlite3.Error:
@@ -1286,8 +1324,11 @@ def fetch_data():
 class SolarMonitor:
     """Collect inverter data continuously, independently of browser polling."""
 
-    def __init__(self, tracker, interval=2):
+    def __init__(self, tracker, interval=2, *, charger=None):
         self.tracker = tracker
+        self.charger = charger
+        self.last_night_minute = None
+        self.night_recording = None
         self.interval = interval
         self.lock = threading.Lock()
         self.data = {"error": "Waiting for the first inverter reading"}
@@ -1307,9 +1348,40 @@ class SolarMonitor:
         except sqlite3.Error:
             pass
 
+    def _record_night(self, solar, now):
+        minute = now.replace(second=0, microsecond=0)
+        if self.charger is None or minute == self.last_night_minute:
+            return
+        charger = self.charger.telemetry()
+        local = now.astimezone(self.tracker.database.site_zone)
+        recommendation = night_charging.preview({**solar, "wattpilot": charger}, local)
+        if recommendation is None:
+            self.last_night_minute = minute
+            return
+        # Never persist dashboard fallbacks as measured watts or SOC.
+        if "error" in solar or solar.get("stale"):
+            solar = {}
+        if not charger.get("connected") or not night_charging.fresh(charger, now):
+            charger = {}
+        elif not charger.get("power_available", True):
+            charger["power_w"] = None
+        try:
+            recording = self.tracker.database.record_night_sample(minute, solar, charger, recommendation)
+        except sqlite3.Error:
+            self.night_recording = "Recording failed. Retrying."
+            return
+        self.last_night_minute = minute
+        if recording:
+            self.night_recording = f"Last sample: {local:%Y-%m-%d %H:%M} (site time)."
+        else:
+            self.night_recording = "Five-day recording complete."
+            self.charger = None
+
     def _run(self):
         while True:
             snapshot = fetch_data()
+            now = datetime.now(UTC)
+            self._record_night(snapshot, now)
             with self.lock:
                 previous = dict(self.data)
 
@@ -1323,7 +1395,7 @@ class SolarMonitor:
                     snapshot = previous
             else:
                 # Record only fresh device readings, before the display's stale fallback.
-                self._record_battery(snapshot, datetime.now(UTC))
+                self._record_battery(snapshot, now)
                 if snapshot["soc"] is None and previous.get("soc") is not None:
                     snapshot["soc"] = previous["soc"]
                     snapshot["temp"] = previous.get("temp")
@@ -1347,6 +1419,7 @@ class SolarMonitor:
                 snapshot["stale"] = False
                 snapshot["last_success_at"] = datetime.now().isoformat()
 
+            snapshot["night_recording"] = self.night_recording
             with self.lock:
                 self.data = snapshot
             time.sleep(self.interval)
@@ -1516,7 +1589,7 @@ else:
         sample_recorder=database.record_viessmann_sample,
         site_zone=SITE_TIMEZONE,
     )
-    solar_monitor = SolarMonitor(daily_energy)
+    solar_monitor = SolarMonitor(daily_energy, charger=wattpilot)
 
 
 def format_power(v):
@@ -1528,7 +1601,8 @@ def format_power(v):
 
 @app.route("/")
 def index():
-    return render_template("index.html", charge_limits=PolestarMonitor.CHARGE_LIMITS)
+    return render_template("index.html", charge_limits=PolestarMonitor.CHARGE_LIMITS,
+                           night_examples=night_charging.examples())
 
 
 @app.route("/manifest.webmanifest")
@@ -1569,6 +1643,7 @@ def data():
         if wattpilot is not None:
             d["wattpilot"] = {**wattpilot.snapshot(), "mode_allowed": local_controls_allowed()}
 
+    d["night_preview"] = night_charging.preview(d, datetime.now(SITE_TIMEZONE))
     if "error" in d:
         return jsonify(d)
 

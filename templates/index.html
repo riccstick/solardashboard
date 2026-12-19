@@ -15,7 +15,7 @@
     <link rel="icon" href="{{ url_for('app_asset', filename='icons/icon-192.png') }}" sizes="192x192">
     <link rel="apple-touch-icon" href="{{ url_for('app_asset', filename='icons/apple-touch-icon.png') }}">
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=73) }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=74) }}">
     <link rel="stylesheet" href="{{ url_for('app_asset', filename='pwa.css') }}">
 </head>
 
@@ -202,6 +202,28 @@
         </section>
     </div>
 
+    <details id="night-preview" class="dashboard-panel night-preview" hidden>
+        <summary>
+            Night charging <span class="simulation-badge">Preview only</span>
+            <span id="night-decision" role="status"></span>
+        </summary>
+        <p id="night-reason"></p>
+        <p id="night-recording" class="supporting-text" hidden></p>
+        <p class="supporting-text">
+            Assumes a daily 00:00–04:00 minimum charge of 3.75 kW, site time.
+            No commands are sent. The inverter still follows its own settings.
+        </p>
+        <div class="night-example">
+            <label for="night-scenario">Try a scenario</label>
+            <select id="night-scenario" class="device-button">
+                {% for label, action, reason in night_examples %}
+                <option value="{{ action }} · {{ reason }}">{{ label }}</option>
+                {% endfor %}
+            </select>
+            <output id="night-result" for="night-scenario">{{ night_examples[0][1] }} · {{ night_examples[0][2] }}</output>
+        </div>
+    </details>
+
     <section class="dashboard-panel energy-totals" aria-labelledby="energy-totals-heading">
         <div class="section-header">
             <h2 id="energy-totals-heading">Energy totals</h2>
@@ -243,7 +265,7 @@
     </section>
 </main>
 
-<script src="{{ url_for('static', filename='js/dashboard.js', v=72) }}"></script>
+<script src="{{ url_for('static', filename='js/dashboard.js', v=74) }}"></script>
 <script src="{{ url_for('app_asset', filename='pwa.js') }}"></script>
 
 </body>

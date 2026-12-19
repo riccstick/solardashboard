@@ -135,6 +135,7 @@ function dashboard() {
     });
     return {
         poll: context.updateData,
+        showNightScenario: context.showNightScenario,
         resize(width, height = width) {
             boardWidth = width;
             boardHeight = height;
@@ -1089,6 +1090,28 @@ test("inverter and network outages mark retained car readings as stale", async (
 });
 
 const ecoCharger = { configured: true, connected: true, mode: "Eco", mode_allowed: true };
+
+test("night examples stay separate from the live preview and never send commands", async () => {
+    const ui = dashboard();
+    const first = ui.poll();
+    ui.replyData(0, {
+        night_preview: { time: "00:30", action: "Hold home battery", reason: "Car charging." },
+        night_recording: "Last sample: 2026-12-19 00:30 (site time).",
+    });
+    await first;
+    assert.equal(ui.node("night-preview").hidden, false);
+    assert.equal(ui.node("night-recording").hidden, false);
+    assert.equal(ui.node("night-recording").textContent, "Last sample: 2026-12-19 00:30 (site time).");
+    ui.node("night-scenario").value = "Normal operation";
+    ui.showNightScenario();
+    assert.equal(ui.node("night-result").textContent, "Normal operation");
+    assert.equal(ui.node("night-decision").textContent, "00:30 · Hold home battery");
+    assert.equal(ui.requests.length, 1);
+    const lost = ui.poll();
+    ui.reject(1);
+    await lost;
+    assert.equal(ui.node("night-preview").hidden, true);
+});
 
 test("5–9 and 0 select the corresponding Polestar charge limit once", async () => {
     for (const [key, level] of [["5", 50], ["6", 60], ["7", 70], ["8", 80], ["9", 90], ["0", 100]]) {
