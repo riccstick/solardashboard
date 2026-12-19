@@ -26,7 +26,7 @@
 }
 .legend span {
     color: var(--flow-color);
-    min-width: 4ch;
+    min-width: 5.5ch;
     text-align: right;
 }
 .legend button:hover { border-color: var(--flow-color); }

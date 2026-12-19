@@ -65,7 +65,7 @@ function createChart(id, definitions) {
         const readings = [];
         for (const item of series) {
             const value = item.values[selected];
-            const text = value === null ? "—" : value.toFixed(id === "power" ? 2 : 1);
+            const text = value === null ? "—" : value.toFixed(id === "power" ? 2 : 1).replace(/^-0\.00$/, "0.00");
             item.output.textContent = text;
             if (!item.visible) continue;
             readings.push(item.name + " " + text);
@@ -84,7 +84,7 @@ function createChart(id, definitions) {
         const active = series.filter(item => item.visible);
         const { min, max, step } = id === "soc" ? { min: 0, max: 4, step: 25 }
             : powerScale(active.flatMap(item => item.values).filter(Number.isFinite));
-        width = svg.clientWidth - left - 21;
+        width = Math.max(1, svg.clientWidth - left - 21);
         const bottom = svg.clientHeight - 26;
         x = i => left + i / last * width;
         y = value => 12 + (max - value / step) / (max - min) * (bottom - 12);

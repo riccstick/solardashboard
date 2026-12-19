@@ -131,6 +131,40 @@ class EnergyDatabaseTests(unittest.TestCase):
         self.assertEqual(month["direct_solar_kwh"], 2.4)
         self.assertEqual(month["self_sufficiency_pct"], 62.5)
 
+    def test_power_history_uses_only_completed_intervals_and_keeps_gaps(self):
+        end = datetime(2026, 12, 19, 10, tzinfo=UTC)
+        first = end - timedelta(hours=24)
+        values = {
+            "solar_generated_wh": 250, "used_wh": 500, "imported_wh": 100,
+            "exported_wh": 0, "solar_local_wh": 250, "direct_solar_wh": 250,
+        }
+        for stamp in (first - timedelta(minutes=5), first, end):
+            self.database.add_interval(values, stamp)
+        self.database.add_wattpilot_energy(300, first)
+        self.database.add_wattpilot_energy(125, end - timedelta(minutes=1))
+        with self.database.connect() as connection:
+            connection.execute("UPDATE wattpilot_energy_intervals SET ambiguous_wh = 50 WHERE energy_wh = 300")
+        rows = self.database.power_history(end + timedelta(minutes=3))
+        self.assertEqual(len(rows), 288)
+        self.assertEqual(datetime.fromisoformat(rows[0]["time"]), first)
+        self.assertEqual(rows[0], {"time": rows[0]["time"], "solar": 3, "load": 6,
+                                   "import": 1.2, "export": 0, "car": 3})
+        self.assertTrue(all(set(row) == {"time"} for row in rows[1:-1]))
+        self.assertEqual(rows[-1], {"time": rows[-1]["time"], "car": 1.5})
+
+    def test_power_history_keeps_independent_battery_samples_and_repeated_hours(self):
+        db = dashboard.EnergyDatabase(self.database.path, site_zone=ZoneInfo("Europe/Vienna"))
+        start = datetime(2026, 10, 25, 0, tzinfo=UTC)
+        db.record_battery_sample(start, car_soc=60)
+        db.record_battery_sample(start + timedelta(seconds=30), battery_w=-2000, home_soc=0)
+        db.record_battery_sample(start + timedelta(minutes=1), battery_w=-1000, home_soc=2)
+        db.record_battery_sample(start + timedelta(hours=1), battery_w=1000)
+        rows = db.power_history(start + timedelta(hours=24))
+        self.assertEqual(rows[0], {"time": "2026-10-25T02:00:00+02:00", "home_soc": 1,
+                                   "car_soc": 60, "battery": -1.5})
+        self.assertEqual(rows[12], {"time": "2026-10-25T02:00:00+01:00", "battery": 1})
+        self.assertEqual(len(rows), 288)
+
     def test_wattpilot_retries_only_uncommitted_energy_in_original_buckets(self):
         monitor = dashboard.WattpilotMonitor(None, None, self.database)
         start = datetime(2026, 12, 19, 10, 4, 48, tzinfo=UTC)
@@ -653,6 +687,17 @@ class PolestarChargeLimitTests(unittest.TestCase):
               self.assertRaises(asyncio.CancelledError)):
             asyncio.run(self.monitor._poll_loop())
 
+    def test_only_fresh_selected_vehicle_soc_is_recorded(self):
+        recorder = self.monitor.sample_recorder = Mock(side_effect=sqlite3.OperationalError("locked"))
+        self.poll_once()
+        self.assertTrue(self.monitor.snapshot()["connected"])
+        self.vehicles.return_value = [self.other]
+        self.poll_once()
+        self.vehicles.side_effect = OSError("offline")
+        self.poll_once()
+        recorder.assert_called_once()
+        self.assertEqual(recorder.call_args.kwargs, {"car_soc": 57})
+
     def test_only_confirmed_target_is_displayed_and_polling_returns_to_normal(self):
         self.assertEqual(self.monitor.snapshot()["charge_limit"], 100)
         self.assertEqual(self.monitor.request_charge_limit(70)[1], 202)
@@ -1016,6 +1061,17 @@ class PolestarPreheatTests(unittest.TestCase):
 
 
 class SolarMonitorTests(unittest.TestCase):
+    def test_battery_sample_rate_and_missing_readings(self):
+        tracker = Mock()
+        with patch.object(dashboard.threading, "Thread"):
+            monitor = dashboard.SolarMonitor(tracker)
+        now = datetime(2026, 12, 19, 10, tzinfo=UTC)
+        reading = {"soc": 0, "p_batt": 0, "battery_power_available": False}
+        monitor._record_battery(reading, now)
+        monitor._record_battery(reading, now + timedelta(seconds=2))
+        monitor._record_battery({**reading, "soc": None}, now + timedelta(minutes=1))
+        tracker.database.record_battery_sample.assert_called_once_with(now, battery_w=None, home_soc=0)
+
     def test_history_read_failure_marks_cached_totals_until_recovery(self):
         empty = dict.fromkeys(dashboard.ENERGY_SUMMARY_KEYS)
         recorded = {**empty, "rolling_30d": {"solar_generated_kwh": 12.5}}
@@ -1055,6 +1111,24 @@ class SolarMonitorTests(unittest.TestCase):
 
 
 class ApiAndRouteTests(unittest.TestCase):
+    def test_power_chart_is_separate_and_simulation_does_not_read_live_history(self):
+        with (dashboard.app.test_client() as client,
+              patch.object(dashboard.database, "power_history") as history):
+            page = client.get("/").get_data(as_text=True)
+            self.assertIn('href="/history/power"', page)
+            self.assertNotIn("power_history.js", page)
+            chart = client.get("/history/power").get_data(as_text=True)
+            self.assertIn("Simulation", chart)
+            self.assertIn("power_history.js", chart)
+            self.assertIn('"home_soc":', chart)
+            self.assertIn('"car_soc":', chart)
+            history.assert_not_called()
+            with patch.object(dashboard, "SIMULATION_MODE", False):
+                history.return_value = [{"time": "2026-12-19T10:00:00+00:00"}]
+                self.assertIn(b"No completed readings", client.get("/history/power").data)
+                history.side_effect = sqlite3.OperationalError("locked")
+                self.assertIn(b"temporarily unavailable", client.get("/history/power").data)
+
     def test_fetch_data_parses_fronius_responses(self):
         storage_response = Mock()
         storage_response.json.return_value = {

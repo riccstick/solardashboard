@@ -93,6 +93,20 @@ and export, direct solar, and self-sufficiency as columns. It has one row each
 for the last 24 hours, 7 calendar days, and 30 calendar days.
 The longer ranges include today in the configured site time zone.
 
+Select **24 h history** in Live power to open `/history/power`. The two charts
+share a cursor: hover, touch or use the arrow keys to compare power and battery
+charge. Select legend items to hide or restore lines. Refresh for new intervals.
+The charts run locally without a chart service or additional API calls.
+
+The page shows the last 288 completed five-minute intervals in site time.
+Solar, total load (including the car), grid import/export and car charging are
+average kW calculated from recorded Wh. Partial coverage can understate power.
+Wattpilot only stores energy while charging. Export and home battery charging
+appear below zero; import and battery discharge appear above zero.
+Home battery power and charge are sampled once per minute, and Polestar charge
+uses the existing vehicle polls. Battery history starts when the updated server
+runs; earlier charge levels cannot be reconstructed from energy totals.
+
 Polestar settings are optional. When configured, the dashboard fetches the
 vehicle battery level, charge limit and estimated range every ten minutes through the
 `unofficial-polestar-api` package. Battery polling is read-only and short-lived;
