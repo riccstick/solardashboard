@@ -70,6 +70,19 @@ function dashboard() {
         };
     }
     const limitButtons = [50, 60, 70, 80, 90, 100].map(level => ({ ...element(), value: String(level) }));
+    for (const [group, buttons] of [
+        ["polestar-limit", limitButtons],
+        ["wattpilot-toggle", [nodes.get("wattpilot-eco"), nodes.get("wattpilot-standard")]],
+    ]) {
+        for (const button of buttons) {
+            button.disabled = true;
+            button.closest = selector => selector === "[hidden]" && nodes.get(group).hidden ? nodes.get(group) : null;
+            button.addEventListener = (name, handler) => {
+                assert.equal(name, "click");
+                button.click = handler;
+            };
+        }
+    }
     const energyCells = new Map();
     const energyFields = ["solar_generated_kwh", "energy_used_kwh", "energy_imported_kwh",
         "energy_exported_kwh", "direct_solar_kwh", "self_sufficiency_pct"];
@@ -116,6 +129,7 @@ function dashboard() {
         }),
     };
     runInNewContext(script, context);
+    context.bindDeviceToggles();
     const replyData = (index, data) => requests[index].resolve({
         ok: true, json: async () => data,
     });
@@ -144,7 +158,7 @@ function dashboard() {
         jumpWallTime(ms) { wallOffset += ms; },
         pressKey(key, event = {}) {
             let prevented = false;
-            context.handlePreheatShortcut({
+            context.handleDashboardShortcut({
                 key, ...event, preventDefault() { prevented = true; },
             });
             return prevented;
@@ -1076,6 +1090,68 @@ test("inverter and network outages mark retained car readings as stale", async (
 
 const ecoCharger = { configured: true, connected: true, mode: "Eco", mode_allowed: true };
 
+test("5–9 and 0 select the corresponding Polestar charge limit once", async () => {
+    for (const [key, level] of [["5", 50], ["6", 60], ["7", 70], ["8", 80], ["9", 90], ["0", 100]]) {
+        const ui = dashboard();
+        const live = ui.poll();
+        ui.replyData(0, { polestar: {
+            configured: true, connected: true, charge_limit: 85, charge_limit_allowed: true,
+        } });
+        await live;
+        assert.equal(ui.limitButton(level).getAttribute("aria-keyshortcuts"), key);
+        assert.equal(ui.pressKey(key), true);
+        assert.equal(ui.pressKey("5"), false);
+        assert.equal(ui.requests.length, 2);
+        assert.equal(ui.requests[1].url, "/polestar/charge-limit");
+        assert.deepEqual(JSON.parse(ui.requests[1].options.body), { level });
+    }
+});
+
+test("E and S switch Wattpilot modes through the enabled button", async () => {
+    for (const [key, mode, current] of [["e", "Eco", "Standard"], ["S", "Standard", "Eco"]]) {
+        const ui = dashboard();
+        const live = ui.poll();
+        ui.replyData(0, { wattpilot: { ...ecoCharger, mode: current } });
+        await live;
+        assert.equal(ui.pressKey(current[0]), false);
+        assert.equal(ui.pressKey(key), true);
+        assert.equal(ui.pressKey(key), false);
+        assert.equal(ui.requests.length, 2);
+        assert.equal(ui.requests[1].url, "/wattpilot/mode");
+        assert.deepEqual(JSON.parse(ui.requests[1].options.body), { mode });
+    }
+});
+
+test("toggle shortcuts ignore typing, modified keys, hidden controls and stale readings", async () => {
+    const ui = dashboard();
+    const live = ui.poll();
+    ui.replyData(0, {
+        wattpilot: ecoCharger,
+        polestar: { configured: true, connected: true, charge_limit: 80, charge_limit_allowed: true },
+    });
+    await live;
+    for (const key of ["8", "1", "4", "%", "Enter"]) assert.equal(ui.pressKey(key), false);
+    for (const event of [
+        { ctrlKey: true }, { metaKey: true }, { altKey: true }, { repeat: true }, { isComposing: true },
+        { defaultPrevented: true }, { target: { isContentEditable: true } }, { target: { closest: () => ({}) } },
+    ]) {
+        assert.equal(ui.pressKey("s", event), false);
+        assert.equal(ui.pressKey("0", event), false);
+    }
+    ui.setHidden(true);
+    assert.equal(ui.pressKey("s"), false);
+    ui.setHidden(false);
+    ui.node("polestar-limit").hidden = true;
+    assert.equal(ui.pressKey("0"), false);
+    ui.node("polestar-limit").hidden = false;
+    const lost = ui.poll();
+    ui.reject(1);
+    await lost;
+    assert.equal(ui.pressKey("s"), false);
+    assert.equal(ui.pressKey("0"), false);
+    assert.equal(ui.requests.length, 2);
+});
+
 test("Wattpilot switches once and only highlights the reported mode", async () => {
     const ui = dashboard();
     const eco = ui.node("wattpilot-eco");
@@ -1119,6 +1195,10 @@ test("Wattpilot cannot change unavailable, read-only, pending or Next trip readi
         await poll;
         assert.equal(ui.node("wattpilot-standard").disabled, true);
         assert.equal(ui.node("wattpilot-eco").disabled, true);
+        assert.equal(ui.pressKey("s"), false);
+        if (state.mode_allowed === false) {
+            assert.match(ui.node("wattpilot-standard").title, /local dashboard/);
+        }
         await ui.switchMode("Standard");
     }
     assert.equal(ui.node("wattpilot-toggle").hidden, true);

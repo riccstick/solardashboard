@@ -14,6 +14,7 @@ let hasFlowLayout = false;
 
 const energyCells = document.querySelectorAll(".energy-table [data-energy-field]");
 const chargeLimitButtons = document.querySelectorAll("#polestar-limit button");
+const toggleShortcuts = new Map();
 
 let latestViessmann;
 let hasPowerReadings = false;
@@ -107,6 +108,7 @@ function renderWattpilotMode() {
     const canSwitch = connected && latestWattpilot.mode_allowed && !showLabel && !pending;
     for (const option of WATTPILOT_MODES) {
         const button = document.getElementById(`wattpilot-${option.toLowerCase()}`);
+        button.title = toggle.title || `Keyboard shortcut: ${option[0]}`;
         button.setAttribute("aria-pressed", mode === option);
         button.disabled = !canSwitch || mode === option;
     }
@@ -369,13 +371,39 @@ function queuePolestarPreheat() {
     return true;
 }
 
-function handlePreheatShortcut(event) {
+function bindDeviceToggles() {
+    function bind(button, key, action) {
+        button.setAttribute("aria-keyshortcuts", key);
+        button.addEventListener("click", action);
+        toggleShortcuts.set(key, button);
+    }
+
+    for (const button of chargeLimitButtons) {
+        const key = button.value === "100" ? "0" : button.value[0];
+        bind(button, key, () => setChargeLimit(button));
+        button.title = `Keyboard shortcut: ${key} · ${document.getElementById("polestar-limit").title}`;
+    }
+    for (const mode of WATTPILOT_MODES) {
+        const button = document.getElementById(`wattpilot-${mode.toLowerCase()}`);
+        bind(button, mode[0], () => switchWattpilotMode(mode));
+    }
+}
+
+function handleDashboardShortcut(event) {
     if (event.defaultPrevented || event.repeat || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.target?.isContentEditable
         || event.target?.closest?.("input, textarea, select, [role='textbox'], [role='combobox']")) return;
 
-    if (event.key === "Escape" && !event.shiftKey && cancelPolestarPreheat()) event.preventDefault();
-    else if (/^h$/i.test(event.key) && queuePolestarPreheat()) event.preventDefault();
+    if (event.key === "Escape") {
+        if (!event.shiftKey && cancelPolestarPreheat()) event.preventDefault();
+    } else if (/^h$/i.test(event.key)) {
+        if (queuePolestarPreheat()) event.preventDefault();
+    } else {
+        const button = toggleShortcuts.get(event.key.toUpperCase());
+        if (!button || document.hidden || button.disabled || button.closest("[hidden]")) return;
+        event.preventDefault();
+        button.click();
+    }
 }
 
 function cancelPreheatIfHidden() {
@@ -781,15 +809,9 @@ async function updateData() {
 }
 
 window.addEventListener("DOMContentLoaded", () => {
-    for (const button of chargeLimitButtons) {
-        button.addEventListener("click", () => setChargeLimit(button));
-    }
-    for (const mode of WATTPILOT_MODES) {
-        document.getElementById(`wattpilot-${mode.toLowerCase()}`)
-            .addEventListener("click", () => switchWattpilotMode(mode));
-    }
+    bindDeviceToggles();
     document.getElementById("polestar-preheat-button").addEventListener("click", togglePolestarPreheat);
-    document.addEventListener("keydown", handlePreheatShortcut);
+    document.addEventListener("keydown", handleDashboardShortcut);
     document.addEventListener("visibilitychange", cancelPreheatIfHidden);
     window.addEventListener("pagehide", () => cancelPolestarPreheat());
     const observer = new ResizeObserver(layoutFlowDiagram);

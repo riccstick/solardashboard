@@ -51,7 +51,7 @@ SIMULATION_DATABASE_PATH=instance/simulation.db
 The optional Wattpilot IP and password enable live charging data over a local
 WebSocket. Give the Wattpilot a fixed DHCP lease so its address does not change.
 
-In **Devices**, select **Eco** or **Standard** to switch modes immediately.
+In **Devices**, select **Eco** (`E`) or **Standard** (`S`) to switch modes immediately.
 Eco uses the charger's configured PV surplus or flexible tariff rules.
 Standard can draw grid power at the configured current. The highlight follows
 the mode reported by the charger. Next Trip stays read-only.
@@ -103,7 +103,9 @@ the dashboard reconnects. Restart the dashboard after verification to retry
 sooner.
 
 **Charge limit** buttons below the Polestar battery percentage set the car's
-Custom target from 50% to 100% in 10% steps. Selecting a new value replaces
+Custom target from 50% to 100% in 10% steps. Press `5` through `9` for 50% through
+90%, or `0` for 100%. Like clicking a button, the shortcut sends the change
+immediately. Selecting a new value replaces
 Daily or Long Trip mode. The highlighted button shows the car's reported target.
 After a change, the dashboard checks for confirmation for up to one
 minute. If the limit remains unconfirmed, check the Polestar app. A dash means
