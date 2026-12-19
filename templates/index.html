@@ -15,7 +15,7 @@
     <link rel="icon" href="{{ url_for('app_asset', filename='icons/icon-192.png') }}" sizes="192x192">
     <link rel="apple-touch-icon" href="{{ url_for('app_asset', filename='icons/apple-touch-icon.png') }}">
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=66) }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css', v=70) }}">
     <link rel="stylesheet" href="{{ url_for('app_asset', filename='pwa.css') }}">
 </head>
 
@@ -161,9 +161,22 @@
                         </strong>
                     </div>
                     <p class="device-summary supporting-text">
-                        <span id="polestar-card-status">Status unavailable</span>
-                        <span id="polestar-preheat-status" role="status"></span>
-                        <span id="polestar-preheat-announcement" class="visually-hidden" role="status"></span>
+                        <span class="polestar-messages">
+                            <span id="polestar-card-status">Status unavailable</span>
+                            <span id="polestar-limit-other"></span>
+                            <span id="polestar-limit-status" role="status"></span>
+                            <span id="polestar-preheat-status" role="status"></span>
+                            <span id="polestar-preheat-announcement" class="visually-hidden" role="status"></span>
+                        </span>
+                        <span id="polestar-limit" class="device-toggle" role="group" aria-label="Charge limit"
+                              aria-describedby="polestar-limit-status"
+                              title="Charge limit: selecting a limit switches the car to Custom charging." hidden>
+                            {% for level in charge_limits %}
+                            <button type="button" class="device-button" value="{{ level }}" disabled aria-pressed="false"
+                                    aria-label="{{ level }}%">{{ level }}</button>
+                            {% endfor %}
+                            <span aria-hidden="true">%</span>
+                        </span>
                     </p>
                 </article>
                 <article id="wattpilot-energy-card" class="device" hidden>
@@ -171,7 +184,7 @@
                         <h3><i class="fas fa-charging-station" aria-hidden="true"></i>Wattpilot</h3>
                         <strong id="wattpilot-mode" class="device-primary">
                             <span id="wattpilot-mode-label" hidden></span>
-                            <span id="wattpilot-toggle" role="group" aria-label="Wattpilot charging mode">
+                            <span id="wattpilot-toggle" class="device-toggle" role="group" aria-label="Wattpilot charging mode">
                                 <button id="wattpilot-eco" class="device-button" type="button" disabled aria-pressed="false">Eco</button>
                                 <button id="wattpilot-standard" class="device-button" type="button" disabled aria-pressed="false">Standard</button>
                             </span>
@@ -229,7 +242,7 @@
     </section>
 </main>
 
-<script src="{{ url_for('static', filename='js/dashboard.js', v=67) }}"></script>
+<script src="{{ url_for('static', filename='js/dashboard.js', v=71) }}"></script>
 <script src="{{ url_for('app_asset', filename='pwa.js') }}"></script>
 
 </body>

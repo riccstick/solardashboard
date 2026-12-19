@@ -12,8 +12,10 @@ from zoneinfo import ZoneInfo
 
 from polestar_api.exceptions import MfaRequiredError
 from polestar_api.models.battery import Battery
+from polestar_api.models.charging import ChargeTargetLevelSettingType, TargetSocResponse
 from polestar_api.models.climate import ClimatizationInfo, ClimatizationRunningStatus
 from polestar_api.models.climatization import ClimatizationResponse, ClimatizationStartRequest
+from polestar_api.models.common import ChronosStatus, ResponseStatus, ResponseStatusCode
 from polestar_api.models.invocation import InvocationResponse, InvocationStatus
 from wattpilot_api.models import LoadMode
 from websockets.exceptions import ConnectionClosedError
@@ -628,6 +630,137 @@ class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshots[3]["soc"], 57)
 
 
+class PolestarChargeLimitTests(unittest.TestCase):
+    def setUp(self):
+        with patch.object(dashboard.threading.Thread, "start"):
+            self.monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused", vin="selected")
+        self.car = Mock(
+            vin="SELECTED", get_battery=AsyncMock(return_value=Battery(charge_level=57)),
+            get_climate=AsyncMock(return_value=None),
+            get_target_soc=AsyncMock(return_value=TargetSocResponse(target_level=100)),
+            set_target_soc=AsyncMock(return_value=TargetSocResponse(response_status=ResponseStatus(
+                status=ResponseStatusCode.SUCCESS, status_code=ChronosStatus.SENT,
+            ))),
+        )
+        self.other = Mock(vin="OTHER", set_target_soc=AsyncMock())
+        api = self.enterContext(patch("polestar_api.PolestarApi"))
+        self.vehicles = AsyncMock(return_value=[self.other, self.car])
+        api.return_value.__aenter__.return_value = Mock(get_vehicles=self.vehicles)
+        self.poll_once()
+
+    def poll_once(self):
+        with (patch.object(self.monitor, "_wait_for_poll", side_effect=asyncio.CancelledError),
+              self.assertRaises(asyncio.CancelledError)):
+            asyncio.run(self.monitor._poll_loop())
+
+    def test_only_confirmed_target_is_displayed_and_polling_returns_to_normal(self):
+        self.assertEqual(self.monitor.snapshot()["charge_limit"], 100)
+        self.assertEqual(self.monitor.request_charge_limit(70)[1], 202)
+        self.assertEqual(self.monitor.request_charge_limit(60)[1], 409)
+        self.car.set_target_soc.assert_awaited_once_with(70, ChargeTargetLevelSettingType.CUSTOM)
+        self.other.set_target_soc.assert_not_awaited()
+        self.assertEqual(self.monitor.snapshot()["charge_limit"], 100)
+        self.assertEqual(self.monitor.snapshot()["charge_limit_requested"], 70)
+        self.car.get_target_soc.side_effect = [
+            TargetSocResponse(target_level=100), TargetSocResponse(target_level=70),
+        ]
+        with (patch.object(self.monitor, "_wait_for_poll", side_effect=[None, asyncio.CancelledError]) as wait,
+              self.assertRaises(asyncio.CancelledError)):
+            asyncio.run(self.monitor._poll_loop())
+        self.assertEqual(wait.await_args_list, [call(15), call(600)])
+        self.assertEqual(self.monitor.snapshot()["charge_limit"], 70)
+        self.assertIsNone(self.monitor.snapshot()["charge_limit_requested"])
+        self.assertEqual(self.monitor.request_charge_limit(70)[1], 200)
+        self.car.set_target_soc.assert_awaited_once()
+
+    def test_no_write_to_wrong_or_ambiguous_car(self):
+        for vehicles in ([self.other], [self.car, self.car]):
+            self.vehicles.return_value = vehicles
+            self.assertEqual(self.monitor.request_charge_limit(80)[1], 409)
+        self.car.set_target_soc.assert_not_awaited()
+        self.other.set_target_soc.assert_not_awaited()
+
+    def test_only_the_requested_vehicle_can_confirm_the_limit(self):
+        self.monitor.vin = None
+        self.vehicles.return_value = [self.car]
+        self.assertEqual(self.monitor.request_charge_limit(70)[1], 202)
+        self.other.vin = "OTHER-CTED"  # Same display suffix as SELECTED.
+        self.other.get_battery = AsyncMock(return_value=Battery(charge_level=42))
+        self.other.get_climate = AsyncMock(return_value=None)
+        self.other.get_target_soc = AsyncMock(return_value=TargetSocResponse(target_level=70))
+        self.vehicles.return_value = [self.other]
+        self.poll_once()
+        other = self.monitor.snapshot()
+        self.assertEqual(other["charge_limit"], 70)
+        self.assertIsNone(other["charge_limit_requested"])
+        self.assertFalse(other["charge_limit_pending"])
+        self.assertNotIn(self.other.vin, str(other))
+        self.vehicles.return_value = [self.car]
+        self.poll_once()
+        self.assertEqual(self.monitor.snapshot()["charge_limit_requested"], 70)
+        self.car.get_target_soc.return_value = TargetSocResponse(target_level=70)
+        self.poll_once()
+        self.assertIsNone(self.monitor.snapshot()["charge_limit_requested"])
+
+    def test_only_new_dispatch_wakes_poller_even_after_expiry(self):
+        with patch.object(self.monitor, "_wake_poller") as wake:
+            with patch.object(self.monitor, "LIMIT_CHECK_SECONDS", 0):
+                self.assertEqual(self.monitor.request_charge_limit(70)[1], 202)
+            wake.assert_called_once()
+            wake.reset_mock()
+            self.assertEqual(self.monitor.request_charge_limit(100)[1], 200)
+            self.vehicles.side_effect = MfaRequiredError("Verification required")
+            self.assertEqual(self.monitor.request_charge_limit(60)[1], 409)
+            self.assertEqual(self.monitor.request_charge_limit(60)[1], 503)
+            wake.assert_not_called()
+            self.car.set_target_soc.assert_awaited_once()
+
+    def test_lost_reply_still_wakes_poller_for_confirmation(self):
+        self.car.set_target_soc.side_effect = TimeoutError()
+        with patch.object(self.monitor, "_wake_poller") as wake:
+            self.assertEqual(self.monitor.request_charge_limit(70)[1], 502)
+            wake.assert_called_once()
+        self.assertTrue(self.monitor.snapshot()["charge_limit_pending"])
+
+    def test_unavailable_limit_does_not_hide_battery_or_enable_writes(self):
+        for failure in (TargetSocResponse(), OSError("no target")):
+            self.car.get_target_soc.side_effect = [failure]
+            self.poll_once()
+            self.assertEqual(self.monitor.snapshot()["soc"], 57)
+            self.assertIsNone(self.monitor.snapshot()["charge_limit"])
+            self.assertEqual(self.monitor.request_charge_limit(60)[1], 503)
+        self.car.set_target_soc.assert_not_awaited()
+
+    def test_offline_response_does_not_change_reported_limit(self):
+        self.car.set_target_soc.return_value = TargetSocResponse(response_status=ResponseStatus(
+            status=ResponseStatusCode.ERROR, status_code=ChronosStatus.CAR_OFFLINE,
+        ))
+        self.assertEqual(self.monitor.request_charge_limit(90)[1], 409)
+        self.assertFalse(self.monitor.snapshot()["charge_limit_pending"])
+        self.assertEqual(self.monitor.snapshot()["charge_limit"], 100)
+
+    def test_local_route_matches_the_six_selectable_limits(self):
+        path = "/polestar/charge-limit"
+        origin = {"Origin": "http://localhost"}
+        with (patch.dict(dashboard.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": True}),
+              patch.object(dashboard, "SIMULATION_MODE", False),
+              patch.object(dashboard, "polestar", self.monitor),
+              patch.object(self.monitor, "request_charge_limit", return_value=("Requested", 202)) as send,
+              dashboard.app.test_client() as client):
+            self.assertEqual(client.get(path).status_code, 405)
+            self.assertEqual(client.post(path, json={"level": 80}).status_code, 403)
+            self.assertEqual(client.post(path, headers=origin, json={"level": 80},
+                                         environ_base={"REMOTE_ADDR": "192.0.2.1"}).status_code, 403)
+            with patch.object(dashboard, "SIMULATION_MODE", True):
+                self.assertEqual(client.post(path, headers=origin, json={"level": 80}).status_code, 403)
+            for value in (None, True, 40, 55, 110, "80", 80.0, [80]):
+                self.assertEqual(client.post(path, headers=origin, json={"level": value}).status_code, 400)
+            send.assert_not_called()
+            for value in (50, 60, 70, 80, 90, 100):
+                self.assertEqual(client.post(path, headers=origin, json={"level": value}).status_code, 202)
+                send.assert_called_with(value)
+
+
 class PolestarPreheatTests(unittest.TestCase):
     def setUp(self):
         local_bind = patch.dict(dashboard.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": True})
@@ -1211,6 +1344,13 @@ class ApiAndRouteTests(unittest.TestCase):
                     self.assertIn("hidden", button.attrib)
                 summary = card.find("p[@class='device-summary supporting-text']")
                 self.assertIsNotNone(summary)
+                if id_ == "polestar-card":
+                    self.assertIsNone(summary.find(".//select"))
+                    group = summary.find("span[@id='polestar-limit']")
+                    self.assertEqual(group.get("aria-label"), "Charge limit")
+                    self.assertEqual([(b.get("value"), b.text, b.get("aria-label")) for b in group.findall("button")],
+                                     [(str(level), str(level), f"{level}%") for level in range(50, 101, 10)])
+                    self.assertEqual(" ".join("".join(group.itertext()).split()), "50 60 70 80 90 100 %")
                 for field in fields:
                     self.assertIsNotNone(summary.find(f".//*[@id='{field}']"))
 

@@ -5,6 +5,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -659,9 +660,18 @@ class WattpilotMonitor:
         return snapshot
 
 
-class PolestarMonitor:
-    """Poll Polestar battery and parking climate; handle explicit preheat requests."""
+@dataclass(frozen=True)
+class ChargeLimitRequest:
+    vin: str
+    level: int
+    check_until: float
 
+
+class PolestarMonitor:
+    """Poll Polestar telemetry and handle explicit preheat and charge-limit requests."""
+
+    CHARGE_LIMITS = (50, 60, 70, 80, 90, 100)
+    LIMIT_CHECK_SECONDS = 60
     MFA_RETRY_INTERVAL = 3600
     POLL_TIMEOUT_SECONDS = 30
     CLIMATE_READ_TIMEOUT_SECONDS = 8
@@ -684,6 +694,8 @@ class PolestarMonitor:
         self.cloud_lock = threading.Lock()
         self.token_store = MemoryTokenStore()
         self._poll_wakeup = None
+        self.charge_limit_request: ChargeLimitRequest | None = None
+        self.charge_limit_vin = None
         self.preheat_retry_at = 0.0
         self.preheat_pending = False
         self.preheat_instance_id = uuid4().hex
@@ -709,9 +721,13 @@ class PolestarMonitor:
                 continue
             try:
                 async with asyncio.timeout(self.POLL_TIMEOUT_SECONDS):
-                    snapshot = await self._poll_vehicle()
+                    snapshot, selected_vin = await self._poll_vehicle()
                 with self.lock:
                     self.data = snapshot
+                    self.charge_limit_vin = selected_vin
+                    limit = self.charge_limit_request
+                    if limit and limit.vin == selected_vin and snapshot["charge_limit"] == limit.level:
+                        self.charge_limit_request = None
             except MfaRequiredError:
                 with self.lock:
                     self.data.pop("error", None)
@@ -728,6 +744,8 @@ class PolestarMonitor:
             retry_interval = self.interval
             if snapshot.get("verification_required"):
                 retry_interval = max(self.interval, self.MFA_RETRY_INTERVAL)
+            elif snapshot["charge_limit_pending"]:
+                retry_interval = min(self.interval, 15)
             elif snapshot["preheat_state"] in self.PREHEAT_BUSY_STATES:
                 retry_interval = min(self.interval, self.PREHEAT_POLL_INTERVAL)
             await self._wait_for_poll(retry_interval)
@@ -748,12 +766,26 @@ class PolestarMonitor:
             if not loop.is_closed():
                 loop.call_soon_threadsafe(wake.set)
 
-    def _preheat_vehicle(self, vehicles):
+    def _command_vehicle(self, vehicles):
         matches = (
             [car for car in vehicles if car.vin and car.vin.upper() == self.vin]
             if self.vin else vehicles
         )
         return matches[0] if len(matches) == 1 and matches[0].vin else None
+
+    async def _read_charge_limit(self, car):
+        from polestar_api.exceptions import MfaRequiredError
+
+        try:
+            async with asyncio.timeout(6):
+                level = (await car.get_target_soc()).target_level
+                # The SDK returns zero when no target was reported.
+                return level if type(level) is int and 0 < level <= 100 else None
+        except MfaRequiredError:
+            raise
+        except Exception:
+            # Target SOC is optional; keep battery and climate readings available.
+            return None
 
     async def _read_preheat_state(self, car):
         from polestar_api.exceptions import MfaRequiredError
@@ -813,20 +845,81 @@ class PolestarMonitor:
             vehicles = await api.get_vehicles()
             if not vehicles:
                 raise RuntimeError("No Polestar vehicle found for this account")
-            preheat_car = self._preheat_vehicle(vehicles)
-            if preheat_car is not None:
-                self._record_preheat_state(await self._read_preheat_state(preheat_car))
-            car = preheat_car or vehicles[0]
+            selected = self._command_vehicle(vehicles)
+            limit = None
+            if selected is not None:
+                climate, limit = await asyncio.gather(
+                    self._read_preheat_state(selected), self._read_charge_limit(selected),
+                )
+                self._record_preheat_state(climate)
+            car = selected or vehicles[0]
             battery = await car.get_battery()
+            selected_vin = selected.vin.upper() if selected else None
             return {
                 "configured": True,
                 "connected": True,
+                "charge_limit": limit,
                 "soc": self._number(battery, "charge_level", "battery_charge_level_percentage"),
                 "range_km": self._number(battery, "range_km", "estimated_distance_to_empty_km"),
                 "charging_status": self._text(battery, "charging_status", "status"),
                 "updated_at": datetime.now().isoformat(),
                 "vin_suffix": str(getattr(car, "vin", self.vin or ""))[-4:],
-            }
+            }, selected_vin
+
+    def request_charge_limit(self, level):
+        from polestar_api.exceptions import MfaRequiredError
+
+        if not self.cloud_lock.acquire(blocking=False):
+            return "Polestar is busy. Try again shortly.", 409
+        previous_request = self.charge_limit_request
+        try:
+            current = self.snapshot()
+            if current["verification_required"] or not current["connected"] or not current.get("charge_limit"):
+                return "Charge limit unavailable.", 503
+            if current["charge_limit_pending"]:
+                return "Waiting for Polestar.", 409
+            if current["charge_limit"] == level:
+                return "Limit unchanged.", 200
+            return asyncio.run(asyncio.wait_for(self._set_charge_limit(level), self.POLL_TIMEOUT_SECONDS))
+        except MfaRequiredError:
+            with self.lock:
+                self.charge_limit_request = previous_request
+                self.data.update(connected=False, verification_required=True)
+            return "Complete verification at polestar.com first.", 409
+        except Exception:
+            return "Limit not confirmed. Check the Polestar app.", 502
+        finally:
+            # Only a new dispatch needs confirmation, including a lost reply.
+            limit = self.charge_limit_request
+            self.cloud_lock.release()
+            if limit is not None and limit is not previous_request:
+                self._wake_poller()
+
+    async def _set_charge_limit(self, level):
+        from polestar_api import PolestarApi
+        from polestar_api.models.charging import ChargeTargetLevelSettingType
+        from polestar_api.models.common import ChronosStatus, ResponseStatusCode
+
+        async with PolestarApi(email=self.email, password=self.password, token_store=self.token_store) as api:
+            car = self._command_vehicle(await api.get_vehicles())
+            if car is None or car.vin.upper() != self.charge_limit_vin:
+                return "Cannot identify one car. Check POLESTAR_VIN.", 409
+            # Acknowledgment can precede application. Only a fresh read confirms the limit.
+            with self.lock:
+                self.charge_limit_request = ChargeLimitRequest(
+                    car.vin.upper(), level, time.monotonic() + self.LIMIT_CHECK_SECONDS,
+                )
+            reply = await car.set_target_soc(level, ChargeTargetLevelSettingType.CUSTOM)
+            status = reply.response_status
+            if status is None:
+                return "Limit not confirmed. Check the Polestar app.", 502
+            if status.status != ResponseStatusCode.SUCCESS:
+                with self.lock:
+                    self.charge_limit_request = None
+                if status.status_code == ChronosStatus.CAR_OFFLINE:
+                    return "Polestar reports the car is offline.", 409
+                return "Polestar rejected the charge limit.", 409
+            return "Waiting for Polestar.", 202
 
     def request_preheat(self):
         from polestar_api.exceptions import MfaRequiredError
@@ -886,7 +979,7 @@ class PolestarMonitor:
 
         async with PolestarApi(email=self.email, password=self.password, token_store=self.token_store) as api:
             vehicles = await api.get_vehicles()
-            car = self._preheat_vehicle(vehicles)
+            car = self._command_vehicle(vehicles)
             if car is None:
                 if self.vin:
                     return "Configured Polestar VIN was not found or is ambiguous.", 409
@@ -939,6 +1032,9 @@ class PolestarMonitor:
 
     def snapshot(self):
         with self.lock:
+            limit = self.charge_limit_request
+            if limit and limit.vin != self.charge_limit_vin:
+                limit = None
             state = self.preheat_state
             if state in self.PREHEAT_BUSY_STATES:
                 now = time.monotonic()
@@ -951,6 +1047,8 @@ class PolestarMonitor:
             self.preheat_revision += 1
             return {
                 **self.data, "preheat_state": state, "preheat_pending": self.preheat_pending,
+                "charge_limit_requested": limit.level if limit else None,
+                "charge_limit_pending": limit is not None and time.monotonic() < limit.check_until,
                 "preheat_instance_id": self.preheat_instance_id, "preheat_revision": self.preheat_revision,
                 "verification_required": self.data.get("verification_required", False),
             }
@@ -1317,6 +1415,7 @@ class SimulationMonitor:
                 "configured": True,
                 "connected": True,
                 "soc": round(car_soc),
+                "charge_limit": 80,
                 "range_km": round(285 + charge_progress * 34),
                 "charging_status": "Charging" if charging else "Idle",
                 "updated_at": datetime.now().isoformat(),
@@ -1381,7 +1480,7 @@ def format_power(v):
 
 @app.route("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", charge_limits=PolestarMonitor.CHARGE_LIMITS)
 
 
 @app.route("/manifest.webmanifest")
@@ -1415,7 +1514,10 @@ def data():
     if not SIMULATION_MODE:
         d["viessmann"] = viessmann.snapshot()
         if polestar is not None:
-            d["polestar"] = {**polestar.snapshot(), "preheat_allowed": polestar_preheat_allowed()}
+            d["polestar"] = {
+                **polestar.snapshot(), "preheat_allowed": polestar_preheat_allowed(),
+                "charge_limit_allowed": local_controls_allowed(),
+            }
         if wattpilot is not None:
             d["wattpilot"] = {**wattpilot.snapshot(), "mode_allowed": local_controls_allowed()}
 
@@ -1462,6 +1564,20 @@ def wattpilot_mode():
     if wattpilot is None:
         return jsonify(message="Wattpilot unavailable."), 503
     message, status = wattpilot.request_mode(mode)
+    return jsonify(message=message), status
+
+
+@app.post("/polestar/charge-limit")
+def polestar_charge_limit():
+    if not local_control_request_allowed():
+        return jsonify(message="Charge limits require the local dashboard."), 403
+    body = request.get_json(silent=True)
+    level = body.get("level") if isinstance(body, dict) else None
+    if type(level) is not int or level not in PolestarMonitor.CHARGE_LIMITS:
+        return jsonify(message="Choose 50%, 60%, 70%, 80%, 90% or 100%."), 400
+    if polestar is None:
+        return jsonify(message="Polestar unavailable."), 503
+    message, status = polestar.request_charge_limit(level)
     return jsonify(message=message), status
 
 

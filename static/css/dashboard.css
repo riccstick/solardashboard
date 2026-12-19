@@ -359,7 +359,8 @@ body {
 .device-summary {
     font-size: 0.9375rem;
 }
-.device-summary > :not([hidden], :empty, .visually-hidden) ~ :not([hidden], :empty, .visually-hidden)::before {
+:is(.device-summary, .polestar-messages) > :not([hidden], :empty, .visually-hidden)
+    ~ :not([hidden], :empty, .visually-hidden, .device-toggle)::before {
     content: "· ";
     color: var(--muted);
 }
@@ -388,24 +389,46 @@ body {
     cursor: pointer;
 }
 .device-button:disabled { color: var(--muted); cursor: default; }
-#wattpilot-toggle:not([hidden]) {
+.device-toggle:not([hidden]) {
     display: inline-flex;
     padding: 2px;
     border: 1px solid var(--line);
     border-radius: 9px;
     background: var(--panel-end);
 }
-#wattpilot-toggle button {
+.device-toggle button {
     border: 0;
     padding: 4px 10px;
     font-size: 0.9375rem;
 }
-#wattpilot-toggle button:enabled:hover { background: var(--line); }
-#wattpilot-toggle button[aria-pressed="true"] {
+.device-toggle button:enabled:hover { background: var(--line); }
+.device-toggle button[aria-pressed="true"] {
     background: var(--cool);
     color: var(--page);
 }
-#wattpilot-toggle button:focus-visible { outline: 2px solid var(--text); }
+.device-toggle button:focus-visible { outline: 2px solid var(--text); }
+#polestar-card .device-summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+}
+#polestar-limit {
+    margin-inline-start: auto;
+    box-sizing: border-box;
+    width: min(100%, 16rem);
+    font-variant-numeric: tabular-nums;
+}
+#polestar-limit button {
+    flex: 1 0 auto;
+    padding-inline: 0;
+    font-size: 0.875rem;
+}
+#polestar-limit > span {
+    align-self: center;
+    padding-inline: 5px;
+}
+#polestar-limit-status,
 #wattpilot-mode-status { color: var(--solar); }
 #viessmann-card h3 i { color: var(--heat); }
 #battery-device-card h3 i,

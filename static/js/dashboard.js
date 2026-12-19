@@ -13,6 +13,7 @@ const FLOW_CARD_GAP = 8;
 let hasFlowLayout = false;
 
 const energyCells = document.querySelectorAll(".energy-table [data-energy-field]");
+const chargeLimitButtons = document.querySelectorAll("#polestar-limit button");
 
 let latestViessmann;
 let hasPowerReadings = false;
@@ -23,6 +24,10 @@ let latestWattpilot;
 let wattpilotInFlight = false;
 let wattpilotRefreshAfter = 0;
 let wattpilotModeError = null;
+let chargeLimitInFlight = false;
+let chargeLimitRefreshAfter = 0;
+let chargeLimitError = null;
+let reportedLimit = null;
 let preheatReady = false;
 let preheatVerificationRequired = false;
 let preheatInFlight = false;
@@ -165,6 +170,64 @@ function updateWattpilot(wattpilot, poll) {
     return charging ? wattpilotPower : 0;
 }
 
+function disableChargeLimitButtons() {
+    for (const button of chargeLimitButtons) button.disabled = true;
+}
+
+function updateChargeLimit(polestar, poll) {
+    if (poll <= chargeLimitRefreshAfter) return;
+    const level = polestar?.connected ? polestar.charge_limit : null;
+    const valid = Number.isInteger(level) && level > 0 && level <= 100;
+    const requested = polestar?.charge_limit_requested;
+    if (valid && (level === chargeLimitError?.target || level !== reportedLimit)) chargeLimitError = null;
+    reportedLimit = valid ? level : null;
+    document.getElementById("polestar-limit").hidden = !polestar?.connected;
+    const disabled = !valid || !polestar.charge_limit_allowed || polestar.verification_required
+        || polestar.charge_limit_pending || chargeLimitInFlight;
+    let matched = false;
+    for (const button of chargeLimitButtons) {
+        const active = Number(button.value) === reportedLimit;
+        button.setAttribute("aria-pressed", String(active));
+        button.disabled = disabled || active;
+        if (active) matched = true;
+    }
+    // Display out-of-range car settings (e.g. 85%) without offering them as choices.
+    setText("polestar-limit-other", !polestar?.connected || matched ? "" : valid ? `Limit ${level}%` : "Limit —");
+    const message = chargeLimitInFlight ? "Setting limit…"
+        : polestar?.charge_limit_pending ? `Waiting for ${requested}%…`
+        : chargeLimitError?.message ?? (requested ? `${requested}% not confirmed` : "");
+    setText("polestar-limit-status", polestar?.connected ? message : "");
+}
+
+async function setChargeLimit(button) {
+    const level = Number(button.value);
+    if (button.disabled || level === reportedLimit) return;
+    chargeLimitInFlight = true;
+    chargeLimitError = null;
+    disableChargeLimitButtons();
+    setText("polestar-limit-status", "Setting limit…");
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 35000);
+    try {
+        const response = await fetch("/polestar/charge-limit", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ level }),
+            signal: controller.signal,
+        });
+        if (!response.ok) {
+            chargeLimitError = { target: level, message: (await response.json()).message || "Limit not confirmed" };
+        }
+    } catch {
+        chargeLimitError = { target: level, message: "Limit not confirmed" };
+    } finally {
+        window.clearTimeout(timer);
+        chargeLimitInFlight = false;
+        chargeLimitRefreshAfter = nextDataPoll;
+        updateData();
+    }
+}
+
 function updatePolestar(polestar, poll) {
     const polestarConfigured = Boolean(polestar?.configured);
     document.getElementById("polestar-card").hidden = !polestarConfigured;
@@ -185,6 +248,7 @@ function updatePolestar(polestar, poll) {
         }
         setText("polestar-card-status", status);
     }
+    updateChargeLimit(polestar, poll);
     updatePreheatControl(polestar, poll);
 }
 
@@ -432,6 +496,8 @@ function markCarReadingsStale({ polestar, wattpilot } = {}) {
         if (!document.getElementById("wattpilot-energy-card").hidden) setText("wattpilot-status", stale);
     }
     if (!polestar) {
+        disableChargeLimitButtons();
+        setText("polestar-limit-status", "");
         updatePreheatControl(null);
         if (!document.getElementById("polestar-card").hidden) setText("polestar-card-status", stale);
     }
@@ -715,6 +781,9 @@ async function updateData() {
 }
 
 window.addEventListener("DOMContentLoaded", () => {
+    for (const button of chargeLimitButtons) {
+        button.addEventListener("click", () => setChargeLimit(button));
+    }
     for (const mode of WATTPILOT_MODES) {
         document.getElementById(`wattpilot-${mode.toLowerCase()}`)
             .addEventListener("click", () => switchWattpilotMode(mode));

@@ -94,13 +94,20 @@ for the last 24 hours, 7 calendar days, and 30 calendar days.
 The longer ranges include today in the configured site time zone.
 
 Polestar settings are optional. When configured, the dashboard fetches the
-vehicle battery level and estimated range every ten minutes through the
+vehicle battery level, charge limit and estimated range every ten minutes through the
 `unofficial-polestar-api` package. Battery polling is read-only and short-lived;
 `POLESTAR_VIN` is optional when the account contains only one vehicle.
 If the dashboard asks for verification, sign in at polestar.com with the same
 Polestar ID and complete the prompt. Login retries slow to once an hour until
 the dashboard reconnects. Restart the dashboard after verification to retry
 sooner.
+
+**Charge limit** buttons below the Polestar battery percentage set the car's
+Custom target from 50% to 100% in 10% steps. Selecting a new value replaces
+Daily or Long Trip mode. The highlighted button shows the car's reported target.
+After a change, the dashboard checks for confirmation for up to one
+minute. If the limit remains unconfirmed, check the Polestar app. A dash means
+the target is unavailable. The same local access rules as Preheat apply.
 
 **Preheat** needs no separate password. Start the dashboard with
 `uv run python app.py` and `HOST=127.0.0.1`. Open it through `localhost` or

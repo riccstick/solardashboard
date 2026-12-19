@@ -69,6 +69,7 @@ function dashboard() {
                 tileHeights[kind]);
         };
     }
+    const limitButtons = [50, 60, 70, 80, 90, 100].map(level => ({ ...element(), value: String(level) }));
     const energyCells = new Map();
     const energyFields = ["solar_generated_kwh", "energy_used_kwh", "energy_imported_kwh",
         "energy_exported_kwh", "direct_solar_kwh", "self_sufficiency_pct"];
@@ -102,6 +103,7 @@ function dashboard() {
         document: {
             getElementById: (id) => nodes.get(id),
             querySelectorAll: (selector) => {
+                if (selector === "#polestar-limit button") return limitButtons;
                 assert.equal(selector, ".energy-table [data-energy-field]");
                 return [...energyCells.values()];
             },
@@ -130,6 +132,9 @@ function dashboard() {
         },
         updateHeatPump: context.updateViessmann,
         switchMode: context.switchWattpilotMode,
+        setLimit: context.setChargeLimit,
+        limitButtons,
+        limitButton: level => limitButtons.find(button => Number(button.value) === level),
         preheat: context.queuePolestarPreheat,
         clickPreheat: context.togglePolestarPreheat,
         setHidden(hidden) {
@@ -441,6 +446,83 @@ test("Polestar charge and range share the readout without hiding a range-only re
     assert.equal(charge.hidden, true);
     assert.equal(range.hidden, false);
     assert.equal(range.textContent, "0 km");
+});
+
+test("Polestar limit waits for reported SOC target and keeps actual charge separate", async () => {
+    const ui = dashboard();
+    const current = ui.limitButton(80);
+    const full = ui.limitButton(100);
+    const status = ui.node("polestar-limit-status");
+    const car = { configured: true, connected: true, soc: 57, charge_limit: 80, charge_limit_allowed: true };
+    const start = ui.poll();
+    ui.replyData(0, { polestar: car });
+    await start;
+    assert.equal(ui.node("polestar-limit").hidden, false);
+    assert.equal(current.getAttribute("aria-pressed"), "true");
+    assert.equal(current.disabled, true);
+    assert.equal(full.disabled, false);
+    const change = ui.setLimit(full);
+    assert.ok(ui.limitButtons.every(button => button.disabled));
+    assert.equal(current.getAttribute("aria-pressed"), "true");
+    assert.equal(ui.requests[1].url, "/polestar/charge-limit");
+    assert.equal(ui.requests[1].options.method, "POST");
+    assert.deepEqual(JSON.parse(ui.requests[1].options.body), { level: 100 });
+    ui.replyData(1, {});
+    await change;
+    ui.replyData(2, { polestar: { ...car, charge_limit_pending: true, charge_limit_requested: 100 } });
+    await new Promise(setImmediate);
+    assert.ok(ui.limitButtons.every(button => button.disabled));
+    assert.equal(current.getAttribute("aria-pressed"), "true");
+    assert.equal(full.getAttribute("aria-pressed"), "false");
+    assert.match(status.textContent, /100%/);
+    const fresh = ui.poll();
+    ui.replyData(3, { polestar: { ...car, charge_limit: 100 } });
+    await fresh;
+    assert.equal(current.disabled, false);
+    assert.equal(current.getAttribute("aria-pressed"), "false");
+    assert.equal(full.getAttribute("aria-pressed"), "true");
+    assert.equal(ui.node("polestar-limit-other").textContent, "");
+    assert.equal(status.textContent, "");
+    assert.equal(ui.node("polestar-card-soc").textContent, "57%");
+});
+
+test("Polestar displays a new command error over an expired limit request", async () => {
+    const ui = dashboard();
+    const car = {
+        configured: true, connected: true, charge_limit: 80, charge_limit_allowed: true,
+        charge_limit_requested: 100, charge_limit_pending: false,
+    };
+    const start = ui.poll();
+    ui.replyData(0, { polestar: car });
+    await start;
+    const status = ui.node("polestar-limit-status");
+    assert.equal(status.textContent, "100% not confirmed");
+    const change = ui.setLimit(ui.limitButton(70));
+    ui.requests[1].resolve({ ok: false, json: async () => ({ message: "Polestar is busy." }) });
+    await change;
+    ui.replyData(2, { polestar: car });
+    await new Promise(setImmediate);
+    assert.equal(status.textContent, "Polestar is busy.");
+});
+
+test("Polestar shows nonselectable limits and blocks remote and stale changes", async () => {
+    const ui = dashboard();
+    const car = { configured: true, connected: true, charge_limit: 85 };
+    const remote = ui.poll();
+    ui.replyData(0, { polestar: car });
+    await remote;
+    assert.ok(ui.limitButtons.every(button => button.disabled && button.getAttribute("aria-pressed") === "false"));
+    assert.equal(ui.node("polestar-limit-other").textContent, "Limit 85%");
+    const local = ui.poll();
+    ui.replyData(1, { polestar: { ...car, charge_limit_allowed: true } });
+    await local;
+    assert.ok(ui.limitButtons.every(button => !button.disabled));
+    const lost = ui.poll();
+    ui.reject(2);
+    await lost;
+    assert.ok(ui.limitButtons.every(button => button.disabled));
+    await ui.setLimit(ui.limitButton(90));
+    assert.equal(ui.requests.length, 3);
 });
 
 test("Polestar preheat sends once, then stays disabled until the car reports idle", async () => {
