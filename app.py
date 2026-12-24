@@ -83,9 +83,11 @@ class DashboardRuntime:
         if not site.simulation:
             local = local_controls_allowed(simulation=site.simulation)
             d["heating"] = self.heating_readings()
+            preheat_allowed = local and site.vehicle.preheat and site.preheat_enabled
             d["vehicle"] = {
                 **(self.vehicle.snapshot() if self.vehicle else {"configured": False}),
-                "preheat_allowed": local and site.vehicle.preheat and site.preheat_enabled,
+                "preheat_allowed": preheat_allowed,
+                "stop_preheat_allowed": preheat_allowed and site.vehicle.stop_preheat,
                 "charge_limit_allowed": local and bool(site.vehicle.charge_limits),
             }
             d["charger"] = {

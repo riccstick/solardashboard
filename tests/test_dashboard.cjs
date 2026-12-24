@@ -621,7 +621,7 @@ test("Polestar shows nonselectable limits and blocks remote and stale changes", 
     assert.equal(ui.requests.length, 3);
 });
 
-test("Polestar preheat sends once, then stays disabled until the car reports idle", async () => {
+test("A start-only provider stays disabled until the car reports idle", async () => {
     const ui = dashboard();
     const button = ui.node("polestar-preheat-button");
     const status = ui.node("polestar-preheat-status");
@@ -689,6 +689,103 @@ test("Polestar preheat sends once, then stays disabled until the car reports idl
     assert.equal(button.disabled, false);
 });
 
+test("Stop uses the same cancellable five seconds and waits for idle", async () => {
+    const ui = dashboard();
+    const button = ui.node("polestar-preheat-button");
+    const status = ui.node("polestar-preheat-status");
+    const running = {
+        ...initialPreheatVersion, configured: true, connected: true, preheat_allowed: true,
+        stop_preheat_allowed: true, preheat_state: "running", preheat_run_id: "run-A",
+    };
+    const initial = ui.poll();
+    ui.replyData(0, { vehicle: running });
+    await initial;
+    assert.equal(button.textContent, "Stop");
+    assert.equal(button.disabled, false);
+    ui.clickPreheat();
+    assert.equal(button.textContent, "Cancel · 5s");
+    ui.advanceTime(2000);
+    ui.clickPreheat();
+    assert.equal(button.textContent, "Stop");
+    assert.equal(ui.pressKey("H"), true);
+    assert.equal(ui.pressKey("Escape"), true);
+    ui.advanceTime(5000);
+    assert.equal(ui.requests.length, 1);
+    assert.equal(ui.pressKey("h"), true);
+    ui.advanceTime(4999);
+    assert.equal(button.textContent, "Cancel · 1s");
+    assert.equal(ui.requests.length, 1);
+    const sending = ui.advanceTime(1);
+    assert.equal(ui.requests[1].url, "/vehicle/preheat/stop");
+    assert.equal(ui.requests[1].options.headers["X-Preheat-Run"], "run-A");
+    assert.equal(ui.requests[1].options.method, "POST");
+    assert.equal(ui.requests[1].options.headers["X-Dashboard-Config"], "current");
+    assert.equal(button.disabled, true);
+    assert.equal(ui.pressKey("H"), false);
+    const latePoll = ui.poll();
+    ui.replyData(1, { ...running, preheat_state: "stopping", preheat_revision: 3, message: "Stopping" });
+    await sending;
+    ui.replyData(2, { vehicle: { ...running, preheat_revision: 2 } });
+    await latePoll;
+    assert.equal(status.textContent, "Stopping preheat…");
+    assert.equal(button.disabled, true);
+    const idle = ui.poll();
+    ui.replyData(3, { vehicle: { ...running, preheat_state: "idle", preheat_revision: 4 } });
+    await idle;
+    assert.equal(button.textContent, "Preheat");
+    assert.equal(button.disabled, false);
+    assert.equal(status.textContent, "");
+});
+
+test("A different running session cancels Stop and requires a fresh countdown", async () => {
+    const ui = dashboard();
+    const button = ui.node("polestar-preheat-button");
+    const running = {
+        ...initialPreheatVersion, configured: true, connected: true, preheat_allowed: true,
+        stop_preheat_allowed: true, preheat_state: "running", preheat_run_id: "run-A",
+    };
+    const initial = ui.poll();
+    ui.replyData(0, { vehicle: running });
+    await initial;
+    ui.clickPreheat();
+    ui.advanceTime(2000);
+    const changed = ui.poll();
+    ui.replyData(1, { vehicle: { ...running, preheat_run_id: "run-B", preheat_revision: 2 } });
+    await changed;
+    assert.equal(button.textContent, "Stop");
+    ui.advanceTime(5000);
+    assert.equal(ui.requests.length, 2);
+
+    ui.clickPreheat();
+    const sending = ui.advanceTime(5000);
+    assert.equal(ui.requests[2].options.headers["X-Preheat-Run"], "run-B");
+    ui.replyData(2, {
+        ...initialPreheatVersion, preheat_revision: 3, preheat_state: "stop_unconfirmed",
+        message: "Stop not confirmed.",
+    });
+    await sending;
+    assert.match(ui.node("polestar-preheat-status").textContent, /Stop not confirmed/);
+    assert.equal(button.disabled, true);
+});
+
+test("A queued stop never starts climate when the car goes idle", async () => {
+    const ui = dashboard();
+    const running = {
+        ...initialPreheatVersion, configured: true, connected: true, preheat_allowed: true,
+        stop_preheat_allowed: true, preheat_state: "running", preheat_run_id: "run-A",
+    };
+    const initial = ui.poll();
+    ui.replyData(0, { vehicle: running });
+    await initial;
+    ui.clickPreheat();
+    const idle = ui.poll();
+    ui.replyData(1, { vehicle: { ...running, preheat_state: "idle", preheat_revision: 2 } });
+    await idle;
+    ui.advanceTime(5000);
+    assert.equal(ui.requests.length, 2);
+    assert.equal(ui.node("polestar-preheat-button").textContent, "Preheat");
+});
+
 test("Parking climate started elsewhere cancels a queued preheat", async () => {
     const ui = dashboard();
     const polestar = {
@@ -701,12 +798,15 @@ test("Parking climate started elsewhere cancels a queued preheat", async () => {
 
     const active = ui.poll();
     ui.replyData(1, {
-        error: "Fronius unavailable", polestar: { ...polestar, preheat_state: "running", preheat_revision: 2 },
+        error: "Fronius unavailable",
+        polestar: { ...polestar, stop_preheat_allowed: true, preheat_state: "running",
+            preheat_run_id: "run-A", preheat_revision: 2 },
     });
     await active;
     ui.advanceTime(5000);
     assert.equal(ui.requests.length, 2);
-    assert.equal(ui.node("polestar-preheat-button").disabled, true);
+    assert.equal(ui.node("polestar-preheat-button").disabled, false);
+    assert.equal(ui.node("polestar-preheat-button").textContent, "Stop");
     assert.equal(ui.node("polestar-preheat-announcement").textContent, "");
     assert.equal(ui.node("polestar-preheat-status").textContent, "Preheat running");
 });

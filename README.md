@@ -191,16 +191,23 @@ the target is unavailable. The same local access rules as Preheat apply.
 `127.0.0.1`, directly or through the SSH tunnel below. Set
 `POLESTAR_PREHEAT_ENABLED=false` to turn the feature off.
 
-**Preheat** or **H** starts a five-second countdown. Click
-**Cancel** or press **Esc** to cancel before the command is sent. Leaving
-the tab cancels the countdown. The button stays disabled while preheat starts
-or runs. The dashboard only sends a start after confirming parking climate
-is idle. It checks status about every 30 seconds during a run and clears the
+Click **Preheat** or press **H** to start parking climate. When the car reports
+that parking climate is running, the button changes to **Stop** and **H** also
+requests a stop. Both actions wait five seconds. Click **Cancel**, press **Esc**
+or leave the tab to cancel. A change from running to idle or vice versa cancels
+the countdown instead of reversing the command. A queued stop also cancels
+if the selected car or the reported preheat session changes.
+
+The dashboard checks the selected car's climate again before sending a command.
+It only starts idle climate and only stops confirmed running climate. The
+button stays disabled while starting or stopping. The dashboard checks status
+about every 30 seconds during a run and clears the
 message when the car reports idle. If a command's reply is lost, the dashboard
 checks status without resending and keeps the button disabled while the server
 handles the request. A failed status check before dispatch does not start the
 one-minute cooldown. Repeated climate readings do not extend the 32-minute
-tracking window. If status stays
+tracking window. A stop request keeps its own 90-second confirmation window
+even if the original tracking window ends sooner. If status stays
 stale, check the Polestar app. The current client does not expose measured cabin
 temperature. The car manages the run; the dashboard does not schedule, extend,
 or retry it. Simulation and direct LAN access cannot send commands. Do not
@@ -304,11 +311,11 @@ Add any new settings to the wizard and `.env.example`.
 
 | Role | Example snapshot fields | Optional controls |
 | --- | --- | --- |
-| Vehicle | `soc`, `range_km`, `charging_status`, `charge_limit` | `request_charge_limit(level)`, `request_preheat()` |
+| Vehicle | `soc`, `range_km`, `charging_status`, `charge_limit` | `request_charge_limit(level)`, `request_preheat()`, `request_stop_preheat(run_id)` |
 | Charger | `status`, `power_w`, `mode`, `energy_today_kwh` | `request_mode(mode)` |
 | Heating | `hot_water_temp_c`, `outside_temp_c`, `compressor_active` | Read-only |
 
-Controls default to off. Declare supported `charge_limits`, `preheat` and `modes`
+Controls default to off. Declare supported `charge_limits`, `preheat`, `stop_preheat` and `modes`
 only when the device implements those commands. Commands return a message and
 HTTP status. Preheat also needs versioned state feedback like the Polestar
 adapter. Night preview is disabled for new providers by default. To opt in,
@@ -320,10 +327,12 @@ in both `telemetry()` and `snapshot()`.
 
 `/data` exposes `vehicle`, `charger` and `heating`. The current integrations also
 retain their original keys and command routes for older clients. New clients
-use `/vehicle/charge-limit`, `/vehicle/preheat` and `/charger/mode`. Both route
+use `/vehicle/charge-limit`, `/vehicle/preheat`, `/vehicle/preheat/stop` and `/charger/mode`. Both route
 sets enforce the same local-only, same-origin restrictions. All command POSTs
 require `X-Dashboard-Config` with the `dashboard_version` from the displayed
-dashboard. The version changes on every restart. Refresh stale readings before
+dashboard. The version changes on every restart. For Stop, capture the opaque
+`vehicle.preheat_run_id` from `/data` when the countdown starts and send it
+in `X-Preheat-Run`. Cancel if the ID changes. Refresh stale readings before
 issuing a new command; never automatically replay an old command. Switching providers
 does not migrate or erase SQLite history; historical data is grouped by role.
 

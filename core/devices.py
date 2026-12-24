@@ -44,6 +44,7 @@ class Provider:
     connect_path: str = ""
     modes: tuple[str, ...] = ()
     night_preview: bool = False
+    stop_preheat: bool = False
 
 
 def select_provider(registry, key, name, default):

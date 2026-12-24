@@ -74,9 +74,13 @@ def register_controls(
         message, status = vehicle.request_charge_limit(level)
         return jsonify(message=message), status
 
+    @app.post("/vehicle/preheat/stop")
+    def vehicle_stop_preheat():
+        return vehicle_preheat(stop=True)
+
     @app.post("/vehicle/preheat")
     @app.post("/polestar/preheat")
-    def vehicle_preheat():
+    def vehicle_preheat(*, stop=False):
         site = config()
         # Loopback plus a literal local host blocks remote clients and DNS rebinding.
         # Browsers must also send the same Origin before any vehicle command can run.
@@ -85,13 +89,22 @@ def register_controls(
         legacy = request.path.startswith("/polestar/")
         if not site.vehicle.preheat or (legacy and site.vehicle is not legacy_vehicle):
             return jsonify(message="Preheat unavailable."), 404
+        if stop and not site.vehicle.stop_preheat:
+            return jsonify(message="Stopping preheat unavailable."), 404
         vehicle = get_vehicle()
         if vehicle is None:
             return jsonify(message="Vehicle is not configured."), 503
-        message, status = vehicle.request_preheat()
+        if stop:
+            run_id = request.headers.get("X-Preheat-Run")
+            if not run_id:
+                return jsonify(message="Refresh the dashboard before stopping preheat."), 409
+            message, status = vehicle.request_stop_preheat(run_id)
+        else:
+            message, status = vehicle.request_preheat()
         snapshot = vehicle.snapshot()
         return jsonify(
             message=message, preheat_state=snapshot.get("preheat_state"),
+            preheat_run_id=snapshot.get("preheat_run_id"),
             preheat_pending=snapshot.get("preheat_pending"),
             preheat_instance_id=snapshot.get("preheat_instance_id"),
             preheat_revision=snapshot.get("preheat_revision"),

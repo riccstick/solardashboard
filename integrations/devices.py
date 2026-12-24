@@ -42,7 +42,7 @@ CHARGERS = {
 }
 VEHICLES = {
     "polestar": Provider(
-        "Polestar", _polestar, charge_limits=(50, 60, 70, 80, 90, 100), preheat=True,
+        "Polestar", _polestar, charge_limits=(50, 60, 70, 80, 90, 100), preheat=True, stop_preheat=True,
         limit_hint="Charge limit: selecting a limit switches the car to Custom charging.",
         verification_hint="Sign in at polestar.com and complete verification. The dashboard retries hourly.",
     ),

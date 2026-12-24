@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from core.workers import AsyncWorker
 
-from .polestar_preheat import start_climate_once
+from .polestar_preheat import start_climate_once, stop_climate_once
 
 
 @dataclass(frozen=True)
@@ -33,7 +33,7 @@ class PolestarMonitor:
     PREHEAT_STATUS_EXPIRY_SECONDS = 32 * 60
     PREHEAT_TIMEOUT_SECONDS = 30
     PREHEAT_COOLDOWN_SECONDS = 60
-    PREHEAT_BUSY_STATES = {"starting", "running", "unconfirmed"}
+    PREHEAT_BUSY_STATES = {"starting", "running", "stopping", "unconfirmed", "stop_unconfirmed"}
 
     def __init__(self, email, password, vin=None, interval=600, *, sample_recorder=None):
         from polestar_api.auth import MemoryTokenStore
@@ -54,7 +54,10 @@ class PolestarMonitor:
         self.preheat_instance_id = uuid4().hex
         self.preheat_revision = 0
         self.preheat_state = None
+        self.preheat_vin = None
+        self.preheat_run_id = None
         self.preheat_start_until = 0.0
+        self.preheat_stop_until = 0.0
         self.preheat_started_at = None
         self.preheat_updated_at = 0.0
         self.data = {"configured": bool(email and password), "connected": False}
@@ -173,20 +176,38 @@ class PolestarMonitor:
             return "idle"
         return None
 
-    def _record_preheat_state(self, state, *, requested=False):
-        if state is None:
-            return
+    def _record_preheat_state(self, state, *, requested=False, vin=None):
         with self.lock:
             now = time.monotonic()
+            vin = vin.upper() if vin else self.vin
+            if vin and self.preheat_vin and vin != self.preheat_vin:
+                # Never carry a running session or stop grace period to another car.
+                self.preheat_state = self.preheat_vin = self.preheat_run_id = None
+                self.preheat_started_at = None
+                self.preheat_stop_until = self.preheat_retry_at = 0.0
+            if state is None:
+                return
             # The provider can briefly return the old idle state after receiving a command.
             if state == "idle" and now < self.preheat_start_until:
                 return
+            # A stop can also be followed by a cached active reading.
+            if state in ("running", "starting") and now < self.preheat_stop_until:
+                return
+            if state in ("running", "starting"):
+                self.preheat_stop_until = 0.0
+            if state == "running":
+                if self.preheat_state != "running" or self.preheat_vin != vin:
+                    self.preheat_run_id = uuid4().hex if vin else None
+                self.preheat_vin = vin
             if state in self.PREHEAT_BUSY_STATES:
                 # The SDK exposes no vehicle timestamp. Repeated reads must not extend the run.
                 if requested or self.preheat_started_at is None:
                     self.preheat_started_at = now
             else:
                 self.preheat_started_at = None
+                self.preheat_vin = None
+                self.preheat_run_id = None
+                self.preheat_stop_until = 0.0
                 if state == "idle" and self.preheat_state in self.PREHEAT_BUSY_STATES:
                     self.preheat_retry_at = 0.0
             self.preheat_state = state
@@ -195,6 +216,14 @@ class PolestarMonitor:
                 self.preheat_start_until = now + self.PREHEAT_STATUS_GRACE_SECONDS
             elif state != "starting":
                 self.preheat_start_until = 0.0
+
+    def _await_preheat_stop(self, *, confirmed):
+        with self.lock:
+            now = time.monotonic()
+            self.preheat_state = "stopping" if confirmed else "stop_unconfirmed"
+            self.preheat_updated_at = now
+            self.preheat_stop_until = now + self.PREHEAT_STATUS_GRACE_SECONDS
+            self.preheat_start_until = 0.0
 
     async def _poll_vehicle(self):
         from polestar_api import PolestarApi
@@ -211,7 +240,7 @@ class PolestarMonitor:
                 climate, limit = await asyncio.gather(
                     self._read_preheat_state(selected), self._read_charge_limit(selected),
                 )
-                self._record_preheat_state(climate)
+                self._record_preheat_state(climate, vin=selected.vin)
             car = selected or vehicles[0]
             battery = await car.get_battery()
             selected_vin = selected.vin.upper() if selected else None
@@ -282,6 +311,12 @@ class PolestarMonitor:
             return "Waiting for Polestar.", 202
 
     def request_preheat(self):
+        return self._request_preheat(stop=False)
+
+    def request_stop_preheat(self, run_id):
+        return self._request_preheat(stop=True, run_id=run_id)
+
+    def _request_preheat(self, *, stop, run_id=None):
         from polestar_api.exceptions import MfaRequiredError
 
         if not self.cloud_lock.acquire(blocking=False):
@@ -291,6 +326,7 @@ class PolestarMonitor:
         attempted_preheat = False
         dispatched = False
         result = None
+        action = "Stop" if stop else "Preheat"
 
         def mark_dispatched():
             nonlocal dispatched
@@ -303,16 +339,24 @@ class PolestarMonitor:
                 return "Polestar is not configured.", 503
             if snapshot.get("verification_required"):
                 return "Complete verification at polestar.com first.", 409
-            if snapshot["preheat_state"] in self.PREHEAT_BUSY_STATES:
+            if stop and snapshot["preheat_state"] != "running":
+                return "Preheat is not confirmed running.", 409
+            # The cloud lock prevents a poll from changing the target before dispatch.
+            if stop and (not run_id or run_id != snapshot["preheat_run_id"]):
+                return "Stop cancelled. The car or preheat session changed.", 409
+            if not stop and snapshot["preheat_state"] in self.PREHEAT_BUSY_STATES:
                 return "Cabin preheating is already starting or running.", 409
-            if time.monotonic() < self.preheat_retry_at:
+            if not stop and time.monotonic() < self.preheat_retry_at:
                 return "Wait one minute between preheat attempts.", 429
             attempted_preheat = True
             result = asyncio.run(asyncio.wait_for(
-                self._start_preheat(on_dispatch=mark_dispatched), self.PREHEAT_TIMEOUT_SECONDS,
+                self._send_preheat(stop=stop, on_dispatch=mark_dispatched), self.PREHEAT_TIMEOUT_SECONDS,
             ))
             if result[1] in (200, 202):
-                self._record_preheat_state("starting", requested=True)
+                if stop:
+                    self._await_preheat_stop(confirmed=True)
+                else:
+                    self._record_preheat_state("starting", requested=True)
             return result
         except MfaRequiredError:
             with self.lock:
@@ -320,42 +364,54 @@ class PolestarMonitor:
                 self.data.update({"connected": False, "verification_required": True})
             return "Complete verification at polestar.com first.", 409
         except TimeoutError:
-            return "Preheat not confirmed. Check the Polestar app before retrying.", 504
+            return f"{action} not confirmed. Check the Polestar app before retrying.", 504
         except Exception:
-            return "Preheat not confirmed. Check the Polestar app before retrying.", 502
+            return f"{action} not confirmed. Check the Polestar app before retrying.", 502
         finally:
             if dispatched and (result is None or result[1] not in {200, 202, 409}):
                 # The command may have reached the car even without a reply.
-                self._record_preheat_state("unconfirmed", requested=True)
+                if stop:
+                    self._await_preheat_stop(confirmed=False)
+                else:
+                    self._record_preheat_state("unconfirmed", requested=True)
             with self.lock:
                 self.preheat_pending = False
             self.cloud_lock.release()
             if attempted_preheat and self.snapshot()["preheat_state"] in self.PREHEAT_BUSY_STATES:
                 self._wake_poller()
 
-    async def _start_preheat(self, *, on_dispatch=None):
+    async def _send_preheat(self, *, stop=False, on_dispatch=None):
         from polestar_api import PolestarApi
         from polestar_api.models.invocation import InvocationStatus
 
+        action = "Stop" if stop else "Preheat"
         async with PolestarApi(email=self.email, password=self.password, token_store=self.token_store) as api:
             vehicles = await api.get_vehicles()
             car = self._command_vehicle(vehicles)
             if car is None:
                 if self.vin:
                     return "Configured Polestar VIN was not found or is ambiguous.", 409
-                return "Preheat needs one vehicle. Set POLESTAR_VIN to select your car.", 409
+                return f"{action} needs one vehicle. Set POLESTAR_VIN to select your car.", 409
+            if stop and car.vin.upper() != self.preheat_vin:
+                return "The selected car changed. Refresh its climate status.", 409
 
             state = await self._read_preheat_state(car)
             if state is None:
                 return "Cannot verify cabin climate status. Check the Polestar app.", 503
-            self._record_preheat_state(state)
-            if state in self.PREHEAT_BUSY_STATES:
+            self._record_preheat_state(state, vin=car.vin)
+            if stop:
+                if state != "running" or self.snapshot()["preheat_state"] != "running":
+                    return "Preheat is not confirmed running.", 409
+            elif state in self.PREHEAT_BUSY_STATES:
                 if self.snapshot()["preheat_state"] == "unknown":
                     return "Preheat status is stale. Check the Polestar app.", 409
                 return "Cabin preheating is already starting or running.", 409
 
-            result = await start_climate_once(api, car.vin, on_dispatch=on_dispatch)
+            send = stop_climate_once if stop else start_climate_once
+            result = await send(api, car.vin, on_dispatch=on_dispatch)
         status = getattr(getattr(result, "response", None), "status", None)
+        if stop and status in {InvocationStatus.SUCCESS, InvocationStatus.SENT, InvocationStatus.DELIVERED}:
+            return "Stop requested. Waiting for the car to report idle.", 202
         if status == InvocationStatus.SUCCESS:
             return "Cabin preheating started.", 200
         if status in {InvocationStatus.SENT, InvocationStatus.DELIVERED}:
@@ -367,8 +423,8 @@ class PolestarMonitor:
             InvocationStatus.NOT_ALLOWED_WRONG_USAGE_MODE,
             InvocationStatus.NOT_ALLOWED_CONFLICTING_INVOCATION,
         }:
-            return "Polestar rejected the preheat request.", 409
-        return "Preheat not confirmed. Check the Polestar app before retrying.", 502
+            return f"Polestar rejected the {action.lower()} request.", 409
+        return f"{action} not confirmed. Check the Polestar app before retrying.", 502
 
     @staticmethod
     def _number(value, *names):
@@ -398,15 +454,17 @@ class PolestarMonitor:
             state = self.preheat_state
             if state in self.PREHEAT_BUSY_STATES:
                 now = time.monotonic()
-                if now - self.preheat_started_at >= self.PREHEAT_STATUS_EXPIRY_SECONDS:
+                expired = now - self.preheat_started_at >= self.PREHEAT_STATUS_EXPIRY_SECONDS
+                if expired and now >= self.preheat_stop_until:
                     state = "unknown"
                 elif now - self.preheat_updated_at >= self.PREHEAT_STATUS_GRACE_SECONDS:
-                    state = "unconfirmed"
+                    state = "stop_unconfirmed" if self.preheat_stop_until else "unconfirmed"
             # Order both HTTP responses under the same lock. A new monitor
             # starts a new sequence regardless of changes to the wall clock.
             self.preheat_revision += 1
             return {
                 **self.data, "preheat_state": state, "preheat_pending": self.preheat_pending,
+                "preheat_run_id": self.preheat_run_id if state == "running" else None,
                 "charge_limit_requested": limit.level if limit else None,
                 "charge_limit_pending": limit is not None and time.monotonic() < limit.check_until,
                 "preheat_instance_id": self.preheat_instance_id, "preheat_revision": self.preheat_revision,
