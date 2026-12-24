@@ -1,4 +1,9 @@
-"""Read-only comparison with the site's daily 00:00–04:00 Fronius rule."""
+"""Read-only comparison with the site's daily charging schedule."""
+
+from core.tariff import NightSchedule, clock_label
+
+DEFAULT_SCHEDULE = NightSchedule()
+NIGHT_TRIAL_SECONDS = 5 * 86400
 
 MAX_SAMPLE_AGE = 10
 MIN_CHARGING_W = 15
@@ -23,7 +28,7 @@ def fresh(charger, now):
     return stamp is not None and 0 <= now.timestamp() - stamp <= MAX_SAMPLE_AGE
 
 
-def track_session(previous, reading, local_time):
+def track_session(previous, reading, local_time, *, schedule=DEFAULT_SCHEDULE):
     """Track continuous overnight charging even when the dashboard is closed."""
     stamp = local_time.timestamp()
     reading["observed_at"] = stamp
@@ -34,17 +39,17 @@ def track_session(previous, reading, local_time):
         and 0 <= stamp - last_charge <= MAX_SAMPLE_AGE
     )
     # Conflicting samples cannot extend the grace period or authorize a decision.
-    if state == "charging" and (local_time.hour < 4 or continuing):
+    if state == "charging" and (schedule.contains(local_time.hour * 60 + local_time.minute) or continuing):
         reading["overnight_charge_at"] = stamp
     elif state == "unknown" and reading.get("connected") and continuing:
         reading["overnight_charge_at"] = last_charge
     reading["overnight"] = "overnight_charge_at" in reading
 
 
-def decision(hour, state, overnight=False):
+def decision(hour, state, overnight=False, *, minute=0, schedule=DEFAULT_SCHEDULE):
     if state == "unknown":
-        return "No recommendation", "Waiting for a reliable Wattpilot reading."
-    if hour < 4:
+        return "No recommendation", "Waiting for a reliable charger reading."
+    if schedule.contains(hour * 60 + minute):
         if state == "charging":
             return "Hold home battery", "Car charging. Block both battery charging and discharging."
         return "Allow scheduled charging", "Car idle. Let the inverter follow its overnight charging schedule."
@@ -53,25 +58,31 @@ def decision(hour, state, overnight=False):
     return "Normal operation", "No overnight override. Leave battery management to the inverter."
 
 
-def preview(data, local_time):
-    charger = data.get("wattpilot")
+def preview(data, local_time, *, schedule=DEFAULT_SCHEDULE):
+    charger = data.get("charger", data.get("wattpilot"))
     if not charger or not charger.get("configured"):
         return None
     if data.get("error") or data.get("stale"):
         action, reason = "No recommendation", "Waiting for a fresh inverter reading."
     else:
         state = car_state(charger) if data.get("simulation") or fresh(charger, local_time) else "unknown"
-        action, reason = decision(local_time.hour, state, charger.get("overnight", False))
+        action, reason = decision(local_time.hour, state, charger.get("overnight", False),
+                                  minute=local_time.minute, schedule=schedule)
     return {"time": local_time.strftime("%H:%M"), "action": action, "reason": reason}
 
 
-def examples():
+def examples(schedule=DEFAULT_SCHEDULE):
+    inside = schedule.duration - 1
+    outside = 1440 - schedule.duration - 1
     cases = (
-        ("00:30 · Car charging", 0, "charging", True),
-        ("02:00 · Car finished or unplugged", 2, "idle", False),
-        ("04:15 · Still charging from overnight", 4, "charging", True),
-        ("04:30 · Overnight charging finished", 4, "idle", False),
-        ("12:00 · New daytime charge", 12, "charging", False),
-        ("01:00 · Wattpilot offline", 1, "unknown", False),
+        (schedule.start + min(30, inside), "Car charging", "charging", True),
+        (schedule.start + schedule.duration // 2, "Car finished or unplugged", "idle", False),
+        (schedule.end + min(15, outside), "Still charging from overnight", "charging", True),
+        (schedule.end + min(30, outside), "Overnight charging finished", "idle", False),
+        (schedule.end + min(480, outside), "New charge outside window", "charging", False),
+        (schedule.start + min(60, inside), "Charger offline", "unknown", False),
     )
-    return [(label, *decision(hour, state, overnight)) for label, hour, state, overnight in cases]
+    return [
+        (f"{clock_label(at)} · {label}", *decision(at // 60, state, overnight, minute=at % 60, schedule=schedule))
+        for at, label, state, overnight in cases
+    ]

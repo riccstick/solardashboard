@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/riccstick/solardashboard/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/riccstick/solardashboard/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
 
-Dashboard for solar data from the Fronius API.
+Home energy dashboard with a Fronius inverter integration and a hardware-free simulator.
 
 This is an independent community project. It is not affiliated with, endorsed
 by, or sponsored by Fronius, Wattpilot, Polestar, or Volvo Cars. Product names
@@ -31,22 +31,46 @@ backs up an existing `.env` before replacing it.
 Alternatively, copy `.env.example` to `.env` and edit it manually.
 
 ```bash
+INVERTER_PROVIDER=fronius
 FRONIUS_IP=192.168.50.10
 ELECTRICITY_PRICE_PER_KWH=0.30
 FEED_IN_TARIFF_PER_KWH=0.08
 CURRENCY_SYMBOL=€
+NIGHT_CHARGING_START=00:00
+NIGHT_CHARGING_END=04:00
+NIGHT_CHARGING_MIN_W=3750
+CHARGER_PROVIDER=wattpilot
 WATTPILOT_IP=192.168.50.11
 WATTPILOT_PASSWORD=your-device-password
 DATABASE_PATH=instance/solar_dashboard.db
+VEHICLE_PROVIDER=polestar
 POLESTAR_EMAIL=your-polestar-id-email
 POLESTAR_PASSWORD=your-polestar-id-password
 POLESTAR_VIN=your-vehicle-identification-number
 POLESTAR_PREHEAT_ENABLED=true
+HEATING_PROVIDER=viessmann
 VIESSMANN_CLIENT_ID=your-viessmann-developer-client-id
 VIESSMANN_REDIRECT_URI=http://localhost:8000/viessmann/callback
 SIMULATION_MODE=false
 SIMULATION_DATABASE_PATH=instance/simulation.db
 ```
+
+`INVERTER_PROVIDER` defaults to `fronius` for existing installations.
+Set it to `simulation` to simulate the entire site, including optional devices.
+`SIMULATION_MODE=true` also forces simulation regardless of the configured provider.
+To return to live data, use `INVERTER_PROVIDER=fronius` and `SIMULATION_MODE=false`.
+Unknown live providers stop startup rather than silently selecting hardware.
+
+Existing installations need no new settings. Each optional device defaults to
+the integration shown above. Set any optional provider to `none` to skip that
+device even when its credentials remain in the environment. Restart the server
+after changing providers. Open dashboards reload on the next poll after a
+restart. Simulation uses its own device fixtures.
+
+The House tile shows a dash if the inverter reports no usable load and the
+power balance is incomplete. Missing solar, grid or battery power is not evidence
+of zero flow. Energy totals pause across failed polls or missing solar, load or
+grid readings. Other device readings remain visible.
 
 The optional Wattpilot IP and password enable live charging data over a local
 WebSocket. Give the Wattpilot a fixed DHCP lease so its address does not change.
@@ -60,14 +84,22 @@ Mode changes require `uv run python app.py` with `HOST=127.0.0.1`. Open the
 dashboard through `localhost` or `127.0.0.1`, directly or through the SSH
 tunnel below. Simulation and remote views are read-only.
 
-**Night charging · Preview only** compares the current Wattpilot state with
-an assumed daily 00:00–04:00 minimum battery charge of 3.75 kW in site time.
+**Night charging · Preview only** compares charger activity with an assumed
+daily home battery schedule. The default is 00:00–04:00 at 3.75 kW in site time.
 Expand the panel to try examples without changing live readings. Neither the
 preview nor the examples send commands or change the Fronius schedule.
 
+Set `NIGHT_CHARGING_START` and `NIGHT_CHARGING_END` in the wizard or `.env`
+using 24-hour `HH:MM` site time. Restart the server after editing. The window
+includes the start and excludes the end. For example, `22:30` to `05:15`
+crosses midnight. The times must differ. Set `NIGHT_CHARGING_MIN_W` to the
+positive integer wattage scheduled on the inverter. This value labels the
+preview only. The window drives the recommendations and recorded decisions,
+not the electricity price estimates, which still use flat rates.
+
 - While the car charges overnight, the preview proposes blocking both home
   battery charging and discharging. When idle, it leaves the schedule in place.
-- From 04:00, it proposes blocking discharge only for a continuing overnight
+- After the window ends, it proposes blocking discharge only for a continuing overnight
   session. New daytime sessions leave the inverter in normal operation.
 - Only incoming Wattpilot power measurements refresh the ten-second freshness
   window. Missing or conflicting readings give no recommendation. An overnight
@@ -241,6 +273,60 @@ It also shows simulated outside temperature and heat pump activity.
 It uses `instance/simulation.db` by default so test data cannot modify the live
 dashboard database. A badge in the header identifies the active scenario.
 
+## Adding an inverter
+
+1. Implement `read() -> InverterReading` from [core/inverter.py](core/inverter.py)
+   in a new module under [integrations/inverters](integrations/inverters).
+   Keep network calls and manufacturer-specific conversions inside the adapter.
+2. Report watts: positive solar production, positive total site consumption
+   (including the charger), positive grid import and positive battery discharge.
+   Export and battery charging are negative. Use `None` for missing optional
+   readings, not zero. Omit load only when the power balance can estimate it.
+   Raise an exception if the primary reading fails.
+3. Register the factory in `LIVE_INVERTERS` and add its configuration to
+   `.env.example` and `scripts/configure.py`. Test sign conventions, unavailable
+   sensors and backup operation as in [tests/test_inverters.py](tests/test_inverters.py).
+
+The shared snapshot format keeps the existing dashboard, energy history and
+night preview independent of the inverter API. The inverter interface is read-only.
+
+## Adding a vehicle, charger or heating integration
+
+Implement [Device](core/devices.py) in the appropriate directory under
+`integrations/`. A monitor's `snapshot()` returns cached `configured` and
+`connected` flags plus readings. Do not fetch device data during HTTP requests.
+Register a `Provider` in [integrations/devices.py](integrations/devices.py).
+Its factory receives settings, history hooks and the instance directory.
+If the device starts background work, provide a `close()` method that stops it
+and waits for the worker to exit. If the factory fails before returning a
+device, it must clean up its own resources.
+Add any new settings to the wizard and `.env.example`.
+
+| Role | Example snapshot fields | Optional controls |
+| --- | --- | --- |
+| Vehicle | `soc`, `range_km`, `charging_status`, `charge_limit` | `request_charge_limit(level)`, `request_preheat()` |
+| Charger | `status`, `power_w`, `mode`, `energy_today_kwh` | `request_mode(mode)` |
+| Heating | `hot_water_temp_c`, `outside_temp_c`, `compressor_active` | Read-only |
+
+Controls default to off. Declare supported `charge_limits`, `preheat` and `modes`
+only when the device implements those commands. Commands return a message and
+HTTP status. Preheat also needs versioned state feedback like the Polestar
+adapter. Night preview is disabled for new providers by default. To opt in,
+set `night_preview=True`, expose cached `telemetry()`, and call
+`context.on_charger_sample(previous, reading, observed_at)` when available.
+Use the measurement time in the site timezone, not the dashboard poll time.
+The shared rule adds overnight session markers to the reading. Return them
+in both `telemetry()` and `snapshot()`.
+
+`/data` exposes `vehicle`, `charger` and `heating`. The current integrations also
+retain their original keys and command routes for older clients. New clients
+use `/vehicle/charge-limit`, `/vehicle/preheat` and `/charger/mode`. Both route
+sets enforce the same local-only, same-origin restrictions. All command POSTs
+require `X-Dashboard-Config` with the `dashboard_version` from the displayed
+dashboard. The version changes on every restart. Refresh stale readings before
+issuing a new command; never automatically replay an old command. Switching providers
+does not migrate or erase SQLite history; historical data is grouped by role.
+
 ## Optional app mode
 
 The core project is a browser-based solar dashboard. Optional PWA installation,
@@ -256,6 +342,46 @@ feed-in tariff is used for energy exported to the grid. Adjust both values to
 match your contract so the dashboard's estimated daily value is meaningful.
 
 ## Structure
+
+Importing `app.py` does not read `.env`, open SQLite, or start monitors.
+`create_app()` reads the repository's `.env` with process environment variables
+taking precedence, including during variable expansion. Set
+`PYTHON_DOTENV_DISABLED=1` to skip the file. The factory selects providers
+and connects them to Flask. Each app owns
+its monitors and database handle. Use separate instance directories and database
+paths for independent sites. To run an isolated simulation with no live settings:
+
+```python
+from app import create_app
+
+demo = create_app({"SIMULATION_MODE": "true"}, instance_path="instance/demo")
+```
+
+An explicit settings mapping replaces the normal configuration sources.
+For live use, run one process per site without a reloader to avoid duplicate
+device connections and history writes. The normal launcher remains
+`uv run python app.py`. External WSGI servers should call `app:create_app()`
+instead of importing a global Flask app. Vehicle and charger controls remain
+disabled under external WSGI servers. The launcher stops monitors when the
+server exits. Embedded applications and external servers should call
+`app.extensions["solar_dashboard"].close()` at server shutdown, not after
+each request. Failed startup automatically closes previously started monitors.
+
+`core/monitor.py` polls the inverter, updates energy totals, and records battery
+and night samples independently of browser requests. For isolated tests, create
+`SolarMonitor` with `start_thread=False` and call `poll_once()` for each reading.
+
+`dashboard/views.py` registers read-only pages and JSON endpoints using
+functions that return cached readings and history. These views can run without
+device credentials or a database. `dashboard/controls.py` separately registers
+vehicle and charger commands. It checks local access, request origin and
+provider capabilities before calling a device. Simulation stays read-only.
+
+`storage/database.py` owns SQLite initialization, migrations, and history
+access. `core/energy.py` integrates power samples into energy totals. Importing
+these modules does not start the dashboard. The database path and schema are
+unchanged. If history cannot be read, the history pages show an unavailable
+message and the JSON history endpoints return HTTP 503 rather than empty data.
 
 ```text
 .
@@ -275,10 +401,31 @@ match your contract so the dashboard's estimated daily value is meaningful.
 │   │   └── service-worker.js
 │   └── README.md
 ├── app.py
+├── core
+│   ├── devices.py
+│   ├── energy.py
+│   ├── inverter.py
+│   ├── monitor.py
+│   └── tariff.py
+├── dashboard
+│   ├── controls.py
+│   ├── heating.py
+│   └── views.py
+├── integrations
+│   ├── chargers
+│   ├── devices.py
+│   ├── heating
+│   ├── inverters
+│   ├── simulation.py
+│   └── vehicles
+├── night_charging.py
+├── power_history.py
 ├── pyproject.toml
 ├── README.md
 ├── scripts
 │   └── configure.py
+├── storage
+│   └── database.py
 ├── static
 │   ├── css
 │   │   └── dashboard.css

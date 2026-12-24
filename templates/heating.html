@@ -100,9 +100,9 @@
                 <div><dt>Starts</dt><dd>{{ readings.compressor_starts }}</dd></div>
                 {% endif %}
             </dl>
-            <p class="supporting-text heating-note">{{ 'Totals reported by the heat pump.' if readings.connected else 'Last reported totals · Viessmann unavailable.' }}</p>
+            <p class="supporting-text heating-note">{{ 'Totals reported by the heat pump.' if readings.connected else 'Last reported totals · heating system unavailable.' }}</p>
             {% else %}
-            <p class="supporting-text">No compressor counters available from Viessmann.</p>
+            <p class="supporting-text">No compressor counters available from the heating system.</p>
             {% endif %}
         </section>
     </div>

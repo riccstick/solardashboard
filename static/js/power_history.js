@@ -149,7 +149,7 @@ const inspectors = [
     ]),
     createChart("soc", [
         ["home_soc", "Home battery", "battery-reading"],
-        ["car_soc", "Polestar", "car-reading"],
+        ["car_soc", "Vehicle", "car-reading"],
     ]),
 ].filter(Boolean);
 

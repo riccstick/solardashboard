@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import getpass
+import math
 import os
 import shutil
+import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -12,23 +14,39 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
+if __package__ in (None, ""):
+    # Support the existing "python scripts/configure.py" launchers.
+    sys.path.insert(0, str(PROJECT_DIR))
+
+from core.devices import select_provider  # noqa: E402
+from core.tariff import NightSchedule  # noqa: E402
+from integrations.devices import DEVICE_PROVIDERS  # noqa: E402
+from integrations.inverters import LIVE_INVERTERS  # noqa: E402
+
 ENV_FILE = PROJECT_DIR / ".env"
 EXAMPLE_FILE = PROJECT_DIR / ".env.example"
 
 SETTING_ORDER = (
+    "INVERTER_PROVIDER",
     "FRONIUS_IP",
     "ELECTRICITY_PRICE_PER_KWH",
     "FEED_IN_TARIFF_PER_KWH",
     "CURRENCY_SYMBOL",
+    "NIGHT_CHARGING_START",
+    "NIGHT_CHARGING_END",
+    "NIGHT_CHARGING_MIN_W",
+    "CHARGER_PROVIDER",
     "WATTPILOT_IP",
     "WATTPILOT_PASSWORD",
     "DATABASE_PATH",
     "SITE_TIMEZONE",
     "WATTPILOT_LEGACY_TIMEZONE",
+    "VEHICLE_PROVIDER",
     "POLESTAR_EMAIL",
     "POLESTAR_PASSWORD",
     "POLESTAR_VIN",
     "POLESTAR_PREHEAT_ENABLED",
+    "HEATING_PROVIDER",
     "VIESSMANN_CLIENT_ID",
     "VIESSMANN_REDIRECT_URI",
     "SIMULATION_MODE",
@@ -38,12 +56,13 @@ SETTING_ORDER = (
 )
 
 COMMENTS = {
-    "FRONIUS_IP": "Fronius inverter",
+    "INVERTER_PROVIDER": "Inverter",
     "ELECTRICITY_PRICE_PER_KWH": "Energy prices",
-    "WATTPILOT_IP": "Optional Wattpilot",
+    "NIGHT_CHARGING_START": "Night charging preview only (site time)",
+    "CHARGER_PROVIDER": "Optional charger",
     "DATABASE_PATH": "Storage",
-    "POLESTAR_EMAIL": "Optional Polestar",
-    "VIESSMANN_CLIENT_ID": "Optional Viessmann",
+    "VEHICLE_PROVIDER": "Optional vehicle",
+    "HEATING_PROVIDER": "Optional heating",
     "SIMULATION_MODE": "Simulation",
     "HOST": "Local web server",
 }
@@ -78,6 +97,8 @@ def validate_non_negative_number(value: str) -> str:
         number = float(value)
     except ValueError as error:
         raise ValueError("Enter a number, for example 0.30.") from error
+    if not math.isfinite(number):
+        raise ValueError("Enter a finite number.")
     if number < 0:
         raise ValueError("The value cannot be negative.")
     return value
@@ -170,6 +191,63 @@ def save_env(path: Path, content: str) -> Path | None:
     return backup
 
 
+def configure_inverter(values):
+    provider = values.get("INVERTER_PROVIDER", "").strip().lower() or "fronius"
+    simulation = prompt_bool(
+        "Use simulation mode", provider == "simulation"
+        or values.get("SIMULATION_MODE", "").strip().lower() in {"1", "true", "yes", "on"}
+    )
+    values["SIMULATION_MODE"] = str(simulation).lower()
+    if not simulation:
+        if provider == "simulation":
+            provider = "fronius"
+        if len(LIVE_INVERTERS) > 1 or provider not in LIVE_INVERTERS:
+            provider = prompt_value(
+                f"Inverter provider ({', '.join(LIVE_INVERTERS)})", provider,
+                validator=lambda name: select_provider(LIVE_INVERTERS, "INVERTER_PROVIDER", name, "fronius"),
+            )
+        values["INVERTER_PROVIDER"] = provider
+        if provider == "fronius":
+            values["FRONIUS_IP"] = prompt_value(
+                "Fronius IP address", values.get("FRONIUS_IP", ""), validator=validate_host
+            )
+    return simulation
+
+
+def configure_device(values, key, credential_keys):
+    registry, default = DEVICE_PROVIDERS[key]
+    current = values[key]
+    if len(registry) > 2:
+        values[key] = prompt_value(
+            f"{key} ({', '.join(registry)})", current,
+            validator=lambda name: select_provider(registry, key, name, default),
+        )
+    else:
+        enabled = current != "none" and all(values.get(k) for k in credential_keys)
+        if prompt_bool(f"Configure {registry[default].label}", enabled):
+            values[key] = default
+        else:
+            values[key] = "none"
+    return values[key]
+
+
+def configure_night_schedule(values):
+    edit = prompt_bool("Customize the read-only night charging preview", False)
+    while True:
+        if edit:
+            for key, label in (
+                ("NIGHT_CHARGING_START", "Start in site time (HH:MM)"),
+                ("NIGHT_CHARGING_END", "End in site time (HH:MM)"),
+                ("NIGHT_CHARGING_MIN_W", "Scheduled minimum home battery charge (W)"),
+            ):
+                values[key] = prompt_value(label, values[key])
+        try:
+            return NightSchedule.from_settings(values)
+        except ValueError as error:
+            print(f"  {error}")
+            edit = True
+
+
 def configure() -> None:
     defaults = load_values(EXAMPLE_FILE)
     existing = load_values(ENV_FILE)
@@ -179,15 +257,9 @@ def configure() -> None:
     print("=====================")
     print("Press Return to keep the value shown in brackets.\n")
 
-    simulation = prompt_bool(
-        "Use simulation mode", values.get("SIMULATION_MODE", "false").lower() == "true"
-    )
-    values["SIMULATION_MODE"] = str(simulation).lower()
-
-    if not simulation:
-        values["FRONIUS_IP"] = prompt_value(
-            "Fronius IP address", values.get("FRONIUS_IP", ""), validator=validate_host
-        )
+    simulation = configure_inverter(values)
+    for key, (registry, default) in DEVICE_PROVIDERS.items():
+        values[key] = select_provider(registry, key, values.get(key), default)
 
     values["ELECTRICITY_PRICE_PER_KWH"] = prompt_value(
         "Electricity price per kWh",
@@ -202,12 +274,9 @@ def configure() -> None:
     values["CURRENCY_SYMBOL"] = prompt_value(
         "Currency symbol", values.get("CURRENCY_SYMBOL", "€")
     )
+    schedule = configure_night_schedule(values)
 
-    wattpilot_enabled = prompt_bool(
-        "Configure Wattpilot",
-        bool(values.get("WATTPILOT_IP") and values.get("WATTPILOT_PASSWORD")),
-    )
-    if wattpilot_enabled:
+    if configure_device(values, "CHARGER_PROVIDER", ("WATTPILOT_IP", "WATTPILOT_PASSWORD")) == "wattpilot":
         values["WATTPILOT_IP"] = prompt_value(
             "Wattpilot IP address",
             values.get("WATTPILOT_IP", ""),
@@ -218,14 +287,10 @@ def configure() -> None:
             values.get("WATTPILOT_PASSWORD", ""),
             secret=True,
         )
-    else:
+    elif values["CHARGER_PROVIDER"] == "none" and existing.get("CHARGER_PROVIDER") != "none":
         values["WATTPILOT_IP"] = values["WATTPILOT_PASSWORD"] = ""
 
-    polestar_enabled = prompt_bool(
-        "Configure Polestar",
-        bool(values.get("POLESTAR_EMAIL") and values.get("POLESTAR_PASSWORD")),
-    )
-    if polestar_enabled:
+    if configure_device(values, "VEHICLE_PROVIDER", ("POLESTAR_EMAIL", "POLESTAR_PASSWORD")) == "polestar":
         values["POLESTAR_EMAIL"] = prompt_value(
             "Polestar account email", values.get("POLESTAR_EMAIL", "")
         )
@@ -239,15 +304,12 @@ def configure() -> None:
             values.get("POLESTAR_VIN", ""),
             validator=lambda value: value.strip(),
         )
-    else:
+    elif values["VEHICLE_PROVIDER"] == "none" and existing.get("VEHICLE_PROVIDER") != "none":
         values["POLESTAR_EMAIL"] = ""
         values["POLESTAR_PASSWORD"] = ""
         values["POLESTAR_VIN"] = ""
 
-    viessmann_enabled = prompt_bool(
-        "Configure Viessmann", bool(values.get("VIESSMANN_CLIENT_ID"))
-    )
-    if viessmann_enabled:
+    if configure_device(values, "HEATING_PROVIDER", ("VIESSMANN_CLIENT_ID",)) == "viessmann":
         values["VIESSMANN_CLIENT_ID"] = prompt_value(
             "Viessmann developer client ID", values.get("VIESSMANN_CLIENT_ID", "")
         )
@@ -256,7 +318,7 @@ def configure() -> None:
             values.get("VIESSMANN_REDIRECT_URI")
             or "http://localhost:8000/viessmann/callback",
         )
-    else:
+    elif values["HEATING_PROVIDER"] == "none" and existing.get("HEATING_PROVIDER") != "none":
         values["VIESSMANN_CLIENT_ID"] = ""
         values["VIESSMANN_REDIRECT_URI"] = (
             values.get("VIESSMANN_REDIRECT_URI")
@@ -291,9 +353,9 @@ def configure() -> None:
 
     print("\nConfiguration summary")
     print(f"  Mode: {'simulation' if simulation else 'live inverter'}")
-    print(f"  Wattpilot: {'enabled' if wattpilot_enabled else 'disabled'}")
-    print(f"  Polestar: {'enabled' if polestar_enabled else 'disabled'}")
-    print(f"  Viessmann: {'enabled' if viessmann_enabled else 'disabled'}")
+    print(f"  Night preview: {schedule.label} (site time, read-only)")
+    for key in DEVICE_PROVIDERS:
+        print(f"  {key.removesuffix('_PROVIDER').title()}: {values[key]}")
     print(f"  Dashboard: http://{values['HOST']}:{values['PORT']}")
 
     if not prompt_bool("Save these settings", True):
@@ -312,3 +374,5 @@ if __name__ == "__main__":
         configure()
     except (EOFError, KeyboardInterrupt):
         print("\nSetup cancelled.")
+    except ValueError as error:
+        raise SystemExit(str(error)) from error

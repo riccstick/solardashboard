@@ -43,8 +43,8 @@
             Total load includes car charging. Grid export and battery charging plot below zero.
             {% if not simulation %}Car power appears only during recorded charging.{% endif %}
             {% else %}
-            {% if simulation %}Simulated home battery and Polestar readings.
-            {% else %}Home and Polestar battery history starts with this version. A dash means no reading in that interval.{% endif %}
+            {% if simulation %}Simulated home and vehicle battery readings.
+            {% else %}Home and vehicle battery history. A dash means no reading in that interval.{% endif %}
             {% endif %}
         </p>
     </section>
@@ -55,7 +55,7 @@
     </p>
     <noscript>Enable JavaScript to view power history.</noscript>
     <script type="application/json" id="history-data">{{ rows|tojson }}</script>
-    <script src="{{ url_for('static', filename='js/power_history.js', v=2) }}"></script>
+    <script src="{{ url_for('static', filename='js/power_history.js', v=3) }}"></script>
     {% endif %}
 </main>
 </body>

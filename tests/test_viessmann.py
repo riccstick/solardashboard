@@ -1,8 +1,6 @@
-import atexit
 import base64
 import hashlib
 import json
-import os
 import sqlite3
 import tempfile
 import time
@@ -13,13 +11,11 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
-_IMPORT_TEMP_DIR = tempfile.TemporaryDirectory()
-atexit.register(_IMPORT_TEMP_DIR.cleanup)
-os.environ["SIMULATION_MODE"] = "true"
-os.environ["SIMULATION_DATABASE_PATH"] = str(Path(_IMPORT_TEMP_DIR.name) / "import.db")
-
-import app as dashboard  # noqa: E402
-import viessmann  # noqa: E402
+from core.energy import DailyEnergyTracker
+from dashboard.heating import hourly_profile
+from integrations.heating import viessmann  # noqa: E402
+from storage.database import EnergyDatabase
+from tests.dashboard_fixture import DashboardMixin
 
 
 def response(payload, status=200):
@@ -35,7 +31,7 @@ def feature(name, value, *, key="value", unit=None, device_id="0"):
     }
 
 
-class ViessmannMonitorTests(unittest.TestCase):
+class ViessmannMonitorTests(DashboardMixin, unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
@@ -57,10 +53,10 @@ class ViessmannMonitorTests(unittest.TestCase):
         token_response = response({
             "access_token": "access-token", "refresh_token": "refresh-token", "expires_in": 3600,
         })
-        with (patch.object(dashboard, "SIMULATION_MODE", False),
-              patch.object(dashboard, "viessmann", self.monitor),
+        with (self.site_config(simulation=False),
+              patch.object(self.runtime, "heat_pump", self.monitor),
               patch.object(viessmann.requests, "post", return_value=token_response) as post,
-              dashboard.app.test_client() as client):
+              self.app.test_client() as client):
             canonical = client.get("http://127.0.0.1:8000/viessmann/connect")
             self.assertEqual(canonical.location, "http://localhost:8000/viessmann/connect")
             start = client.get(canonical.location)
@@ -99,10 +95,10 @@ class ViessmannMonitorTests(unittest.TestCase):
         self.assertFalse(restored.snapshot()["authorization_required"])
 
     def test_oauth_rejects_wrong_state_and_remote_clients(self):
-        with (patch.object(dashboard, "SIMULATION_MODE", False),
-              patch.object(dashboard, "viessmann", self.monitor),
+        with (self.site_config(simulation=False),
+              patch.object(self.runtime, "heat_pump", self.monitor),
               patch.object(viessmann.requests, "post") as post,
-              dashboard.app.test_client() as client):
+              self.app.test_client() as client):
             client.get("http://localhost:8000/viessmann/connect")
             rejected = client.get(
                 "http://localhost:8000/viessmann/callback?state=wrong&code=bad"
@@ -291,7 +287,7 @@ class ViessmannMonitorTests(unittest.TestCase):
         self.assertIn("limit reached", self.monitor.snapshot()["message"])
 
 
-class ViessmannHistoryTests(unittest.TestCase):
+class ViessmannHistoryTests(DashboardMixin, unittest.TestCase):
     ENERGY_INTERVAL = {
         "used_wh": 500, "exported_wh": 250, "imported_wh": 0,
         "solar_generated_wh": 800, "solar_local_wh": 550, "direct_solar_wh": 300,
@@ -299,7 +295,7 @@ class ViessmannHistoryTests(unittest.TestCase):
 
     def test_hourly_history_compares_recorded_solar_with_observed_activity(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            db = dashboard.EnergyDatabase(Path(temp_dir) / "energy.db")
+            db = EnergyDatabase(Path(temp_dir) / "energy.db")
             hour = datetime(2026, 11, 22, 12)
             interval = {
                 "used_wh": 500, "exported_wh": 250, "imported_wh": 150,
@@ -336,7 +332,7 @@ class ViessmannHistoryTests(unittest.TestCase):
 
     def test_weekly_profile_averages_only_paired_completed_hours(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            db = dashboard.EnergyDatabase(Path(temp_dir) / "energy.db")
+            db = EnergyDatabase(Path(temp_dir) / "energy.db")
             now = datetime(2026, 11, 22, 13, 30)
             interval = {
                 "used_wh": 500, "exported_wh": 250, "imported_wh": 0,
@@ -357,7 +353,7 @@ class ViessmannHistoryTests(unittest.TestCase):
             db.record_viessmann_sample({"power_w": 5000}, today - timedelta(days=3))
             db.add_interval(interval, today - timedelta(days=3, hours=1))
             db.record_viessmann_sample({"power_w": 5000}, today - timedelta(days=4, hours=1))
-            profile = dashboard.viessmann_hourly_profile(db.viessmann_hourly_history(now, count=169))
+            profile = hourly_profile(db.viessmann_hourly_history(now, count=169))
         noon = profile[12]
         self.assertEqual(noon["solar_kwh"], 1.2)
         self.assertEqual(noon["exported_kwh"], 0.375)
@@ -372,7 +368,7 @@ class ViessmannHistoryTests(unittest.TestCase):
         zone = ZoneInfo("Europe/Vienna")
         now = datetime(2026, 12, 7, 14, 30, tzinfo=zone)
         with tempfile.TemporaryDirectory() as temp_dir:
-            db = dashboard.EnergyDatabase(Path(temp_dir) / "energy.db", site_zone=zone)
+            db = EnergyDatabase(Path(temp_dir) / "energy.db", site_zone=zone)
             for days_ago in (1, 2):
                 noon = now.replace(hour=12, minute=0) - timedelta(days=days_ago)
                 full_hour = noon + timedelta(hours=1)
@@ -385,8 +381,8 @@ class ViessmannHistoryTests(unittest.TestCase):
                         full_hour + timedelta(minutes=bucket * 5),
                     )
             history = db.viessmann_hourly_history(now, count=169)
-        with (patch.object(dashboard, "heating_hours", return_value=history),
-              dashboard.app.test_client() as client):
+        with (patch.object(self.runtime.monitor, "viessmann_hourly_history", return_value=history),
+              self.app.test_client() as client):
             page = client.get("/heating").get_data(as_text=True)
             raw_profile = client.get("/history/viessmann").get_json()["hourly_profile"]
         self.assertIn("13:00 <small>(2 recorded hours)", page)
@@ -411,9 +407,9 @@ class ViessmannHistoryTests(unittest.TestCase):
                     ("2026-12-07T10:05:00+00:00", 250), # Same bucket, already UTC.
                     ("2026-12-07T11:05:00", 900),       # After the queried time.
                 ])
-            db = dashboard.EnergyDatabase(path, site_zone=zone, legacy_wattpilot_zone=UTC)
+            db = EnergyDatabase(path, site_zone=zone, legacy_wattpilot_zone=UTC)
             db.add_wattpilot_energy(500, datetime(2026, 12, 7, 11, 5, tzinfo=zone))
-            db = dashboard.EnergyDatabase(path, site_zone=zone, legacy_wattpilot_zone=zone)
+            db = EnergyDatabase(path, site_zone=zone, legacy_wattpilot_zone=zone)
             now = datetime(2026, 12, 7, 10, 45, tzinfo=UTC)
             hours = db.viessmann_hourly_history(now, count=2)
             self.assertEqual([hour["charged_kwh"] for hour in hours], [None, 2.75])
@@ -425,7 +421,7 @@ class ViessmannHistoryTests(unittest.TestCase):
     def test_repeated_site_hour_keeps_both_occurrences_separate(self):
         zone = ZoneInfo("Europe/Vienna")
         with tempfile.TemporaryDirectory() as temp_dir:
-            db = dashboard.EnergyDatabase(Path(temp_dir) / "energy.db", site_zone=zone)
+            db = EnergyDatabase(Path(temp_dir) / "energy.db", site_zone=zone)
             first = datetime(2026, 10, 25, 0, 10, tzinfo=UTC)
             second = first + timedelta(hours=1)
             db.add_interval(self.ENERGY_INTERVAL, first)
@@ -437,7 +433,7 @@ class ViessmannHistoryTests(unittest.TestCase):
                 connection.execute("""
                     INSERT INTO wattpilot_energy_intervals (bucket_start, energy_wh) VALUES (?, ?)
                 """, ("2026-10-25T02:10:00", 350))
-            db = dashboard.EnergyDatabase(db.path, site_zone=zone, legacy_wattpilot_zone=zone)
+            db = EnergyDatabase(db.path, site_zone=zone, legacy_wattpilot_zone=zone)
             db.add_wattpilot_energy(200, first)
             db.add_wattpilot_energy(300, second)
             db.add_wattpilot_energy(500, datetime(2026, 10, 25, 3, 0))
@@ -454,7 +450,7 @@ class ViessmannHistoryTests(unittest.TestCase):
         zone = ZoneInfo("Europe/Vienna")
         now = datetime(2026, 3, 29, 1, 15, tzinfo=UTC)
         with tempfile.TemporaryDirectory() as temp_dir:
-            db = dashboard.EnergyDatabase(Path(temp_dir) / "energy.db", site_zone=zone)
+            db = EnergyDatabase(Path(temp_dir) / "energy.db", site_zone=zone)
             hours = db.viessmann_hourly_history(now, count=2)
         self.assertEqual([hour["hour"] for hour in hours], [
             "2026-03-29T01:00:00+01:00", "2026-03-29T03:00:00+02:00",
@@ -465,8 +461,8 @@ class ViessmannHistoryTests(unittest.TestCase):
         first = datetime(2026, 10, 25, 2, 59, 59, tzinfo=zone)
         second = datetime(2026, 10, 25, 2, tzinfo=zone, fold=1)
         with tempfile.TemporaryDirectory() as temp_dir:
-            db = dashboard.EnergyDatabase(Path(temp_dir) / "energy.db", site_zone=zone)
-            tracker = dashboard.DailyEnergyTracker(db)
+            db = EnergyDatabase(Path(temp_dir) / "energy.db", site_zone=zone)
+            tracker = DailyEnergyTracker(db)
             tracker.update(-7200, -3600, 7200, 0, now=first)
             result = tracker.update(-7200, -3600, 7200, 0, now=second)
         self.assertEqual(result["solar_generated_today_kwh"], 0.002)
@@ -475,7 +471,7 @@ class ViessmannHistoryTests(unittest.TestCase):
         zone = ZoneInfo("Europe/Vienna")
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "legacy.db"
-            db = dashboard.EnergyDatabase(path, site_zone=zone)
+            db = EnergyDatabase(path, site_zone=zone)
             with db.connect() as connection:
                 connection.execute("PRAGMA user_version = 0")
                 connection.execute(
@@ -484,8 +480,8 @@ class ViessmannHistoryTests(unittest.TestCase):
                 )
                 connection.execute("INSERT INTO viessmann_samples VALUES (?, ?, ?, ?)",
                                    ("2026-11-22T12:00:01", 1, 0, None))
-            db = dashboard.EnergyDatabase(path, site_zone=zone)
-            dashboard.EnergyDatabase(path, site_zone=UTC)
+            db = EnergyDatabase(path, site_zone=zone)
+            EnergyDatabase(path, site_zone=UTC)
             with db.connect() as connection:
                 bucket = connection.execute("SELECT bucket_start FROM energy_intervals").fetchone()
                 sample = connection.execute("SELECT sample_at FROM viessmann_samples").fetchone()
@@ -503,23 +499,23 @@ class ViessmannHistoryTests(unittest.TestCase):
         solar.snapshot.return_value = {"error": "Inverter unavailable"}
         monitor = Mock()
         monitor.snapshot.return_value = {"configured": True, "authorization_required": True}
-        with (patch.object(dashboard, "SIMULATION_MODE", False),
-              patch.object(dashboard, "solar_monitor", solar),
-              patch.object(dashboard, "viessmann", monitor),
-              dashboard.app.test_client() as client):
+        with (self.site_config(simulation=False),
+              patch.object(self.runtime, "monitor", solar),
+              patch.object(self.runtime, "heat_pump", monitor),
+              self.app.test_client() as client):
             payload = client.get("/data").get_json()
         self.assertEqual(payload["error"], "Inverter unavailable")
         self.assertTrue(payload["viessmann"]["authorization_required"])
 
     def test_simulation_serves_hourly_and_weekly_comparisons(self):
-        with dashboard.app.test_client() as client:
+        with self.app.test_client() as client:
             payload = client.get("/history/viessmann").get_json()
         self.assertEqual(len(payload["hours"]), 24)
         self.assertEqual(len(payload["hourly_profile"]), 24)
         self.assertEqual(payload["hourly_profile"][12]["paired_hours"], 7)
 
     def test_heating_page_marks_matches_and_shows_compressor_counters(self):
-        with dashboard.app.test_client() as client:
+        with self.app.test_client() as client:
             response = client.get("/heating")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["Cache-Control"], "no-store")
@@ -534,14 +530,14 @@ class ViessmannHistoryTests(unittest.TestCase):
         zone = ZoneInfo("Europe/Vienna")
         now = datetime(2026, 12, 7, 11, 45, tzinfo=UTC)
         with tempfile.TemporaryDirectory() as temp_dir:
-            db = dashboard.EnergyDatabase(Path(temp_dir) / "energy.db", site_zone=zone)
+            db = EnergyDatabase(Path(temp_dir) / "energy.db", site_zone=zone)
             monitor = Mock()
             monitor.snapshot.return_value = {"configured": False, "connected": False, "compressor_hours": 20}
             hours = db.viessmann_hourly_history(now)
-            with (patch.object(dashboard, "SIMULATION_MODE", False),
-                  patch.object(dashboard, "viessmann", monitor),
-                  patch.object(dashboard, "heating_hours", return_value=hours),
-                  dashboard.app.test_client() as client):
+            with (self.site_config(simulation=False),
+                  patch.object(self.runtime, "heat_pump", monitor),
+                  patch.object(self.runtime.database, "viessmann_hourly_history", return_value=hours),
+                  self.app.test_client() as client):
                 index = client.get("/").get_data(as_text=True)
                 self.assertIn('href="/heating">Heating history</a>', index)
                 html = client.get("/heating").get_data(as_text=True)

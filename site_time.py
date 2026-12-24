@@ -27,6 +27,11 @@ def as_utc(moment, zone):
     return moment.astimezone(UTC)
 
 
+def five_minute_start(moment, zone):
+    utc = as_utc(moment, zone)
+    return utc.replace(minute=(utc.minute // 5) * 5, second=0, microsecond=0)
+
+
 def _hour_start(moment, zone):
     local = moment.astimezone(zone)
     start = moment - timedelta(minutes=local.minute, seconds=local.second,

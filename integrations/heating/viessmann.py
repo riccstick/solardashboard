@@ -1,4 +1,4 @@
-"""Read-only Viessmann cloud integration using OAuth and PKCE."""
+"""Read-only Viessmann heating integration using OAuth and PKCE."""
 
 import base64
 import hashlib
@@ -17,6 +17,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 import requests
 
+from core.workers import PollingWorker
 from site_time import as_utc, site_timezone
 
 AUTHORIZE_URL = "https://iam.viessmann-climatesolutions.com/idp/v3/authorize"
@@ -94,7 +95,7 @@ class ViessmannMonitor:
         self.site_zone = site_zone or site_timezone(None)
         self.lock = threading.RLock()
         self.network_lock = threading.RLock()
-        self.wake = threading.Event()
+        self._worker = PollingWorker("viessmann-monitor", self.poll_once)
         self.pending = {}
         self.target = None
         self.use_device_features = False
@@ -107,7 +108,7 @@ class ViessmannMonitor:
             "message": "Connect your Viessmann account" if not self.token else "Connecting to Viessmann",
         }
         if self.client_id and start_thread:
-            threading.Thread(target=self._run, name="viessmann-monitor", daemon=True).start()
+            self._worker.start()
 
     def _load_token(self):
         if not self.client_id:
@@ -224,7 +225,7 @@ class ViessmannMonitor:
             with self.lock:
                 self.data.update({"connected": False, "authorization_required": False,
                                   "message": "Connecting to Viessmann"})
-        self.wake.set()
+        self._worker.wake.set()
 
     def _token_request(self, data):
         try:
@@ -501,11 +502,8 @@ class ViessmannMonitor:
             self._set_error("Could not read Viessmann data. Check the local token file and API.")
         return self.interval
 
-    def _run(self):
-        while True:
-            delay = self.poll_once()
-            self.wake.wait(delay)
-            self.wake.clear()
+    def close(self):
+        self._worker.close()
 
     def snapshot(self):
         with self.lock:

@@ -1,0 +1,1 @@
+"""Device-independent dashboard contracts."""

@@ -1,12 +1,18 @@
 const MIN_ACTIVE_POWER_W = 15;
-const WATTPILOT_MODES = ["Eco", "Standard"];
+const dashboardVersion = document.body.dataset.dashboardVersion;
+const controlHeaders = { "X-Dashboard-Config": dashboardVersion };
+const modeButtons = new Map(Array.from(document.querySelectorAll("#wattpilot-toggle button"),
+    button => [button.value, button]));
+const vehicleLabel = document.getElementById("polestar-card").dataset.label || "Vehicle";
+const chargerLabel = document.getElementById("wattpilot-energy-card").dataset.label || "Charger";
+const heatingLabel = document.getElementById("viessmann-card").dataset.label || "Heating";
 const PREHEAT_DELAY_MS = 5000;
 const PREHEAT_MAX_LAG_MS = 1000;
 const PREHEAT_REQUEST_TIMEOUT_MS = 40000;
 const PREHEAT_ACTIVE_MESSAGES = {
     starting: "Preheat starting…",
     running: "Preheat running",
-    unconfirmed: "Preheat unconfirmed · check the Polestar app",
+    unconfirmed: `Preheat unconfirmed · check the ${vehicleLabel} app`,
 };
 const FLOW_KINDS = ["solar", "grid", "battery", "house", "car"];
 const FLOW_CARD_GAP = 8;
@@ -92,23 +98,26 @@ function renderEnergyTotals(data) {
         const text = number === null ? "—" : number.toFixed(Number(energyDigits));
         if (cell.textContent !== text) cell.textContent = text;
     }
-    setEnergyStatus(data.history_stale || data.stale);
+    if (data.history_paused && !data.stale && !data.history_stale) {
+        setText("energy-totals-status", "Recording paused · incomplete power readings");
+    } else {
+        setEnergyStatus(data.history_stale || data.stale);
+    }
 }
 
 function renderWattpilotMode() {
     const connected = latestWattpilot?.connected;
     const mode = connected ? latestWattpilot.mode : null;
     const pending = wattpilotInFlight || latestWattpilot?.mode_pending;
-    const showLabel = connected && !WATTPILOT_MODES.includes(mode);
+    const showLabel = connected && !modeButtons.has(mode);
     const toggle = document.getElementById("wattpilot-toggle");
-    toggle.hidden = Boolean(showLabel);
+    toggle.hidden = !modeButtons.size || Boolean(showLabel);
     toggle.title = connected && !latestWattpilot.mode_allowed ? "Mode changes require the local dashboard" : "";
     document.getElementById("wattpilot-mode-label").hidden = !showLabel;
     setText("wattpilot-mode-label", mode || "Unknown");
     const canSwitch = connected && latestWattpilot.mode_allowed && !showLabel && !pending;
-    for (const option of WATTPILOT_MODES) {
-        const button = document.getElementById(`wattpilot-${option.toLowerCase()}`);
-        button.title = toggle.title || `Keyboard shortcut: ${option[0]}`;
+    for (const [option, button] of modeButtons) {
+        button.title = toggle.title || (button.shortcut ? `Keyboard shortcut: ${button.shortcut}` : option);
         button.setAttribute("aria-pressed", mode === option);
         button.disabled = !canSwitch || mode === option;
     }
@@ -116,16 +125,16 @@ function renderWattpilotMode() {
 }
 
 async function switchWattpilotMode(mode) {
-    if (!WATTPILOT_MODES.includes(mode) || document.getElementById(`wattpilot-${mode.toLowerCase()}`).disabled) return;
+    if (!modeButtons.has(mode) || modeButtons.get(mode).disabled) return;
     wattpilotInFlight = true;
     wattpilotModeError = null;
     renderWattpilotMode();
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 10000);
     try {
-        const response = await fetch("/wattpilot/mode", {
+        const response = await fetch("/charger/mode", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { ...controlHeaders, "Content-Type": "application/json" },
             body: JSON.stringify({ mode }),
             signal: controller.signal,
         });
@@ -165,7 +174,7 @@ function updateWattpilot(wattpilot, poll) {
     }
     if (wattpilotConfigured) {
         setText("wattpilot-status", wattpilotConnected
-            ? wattpilot.status || "Connected" : "Wattpilot unavailable");
+            ? wattpilot.status || "Connected" : `${chargerLabel} unavailable`);
         setText("wattpilot-energy-today", formatEnergy(wattpilot.energy_today_kwh));
         setText("wattpilot-energy-7d", formatEnergy(wattpilot.energy_7d_kwh));
     }
@@ -183,7 +192,7 @@ function updateChargeLimit(polestar, poll) {
     const requested = polestar?.charge_limit_requested;
     if (valid && (level === chargeLimitError?.target || level !== reportedLimit)) chargeLimitError = null;
     reportedLimit = valid ? level : null;
-    document.getElementById("polestar-limit").hidden = !polestar?.connected;
+    document.getElementById("polestar-limit").hidden = !polestar?.connected || !chargeLimitButtons.length;
     const disabled = !valid || !polestar.charge_limit_allowed || polestar.verification_required
         || polestar.charge_limit_pending || chargeLimitInFlight;
     let matched = false;
@@ -194,7 +203,8 @@ function updateChargeLimit(polestar, poll) {
         if (active) matched = true;
     }
     // Display out-of-range car settings (e.g. 85%) without offering them as choices.
-    setText("polestar-limit-other", !polestar?.connected || matched ? "" : valid ? `Limit ${level}%` : "Limit —");
+    setText("polestar-limit-other", !polestar?.connected || matched || (!valid && !chargeLimitButtons.length)
+        ? "" : valid ? `Limit ${level}%` : "Limit —");
     const message = chargeLimitInFlight ? "Setting limit…"
         : polestar?.charge_limit_pending ? `Waiting for ${requested}%…`
         : chargeLimitError?.message ?? (requested ? `${requested}% not confirmed` : "");
@@ -211,9 +221,9 @@ async function setChargeLimit(button) {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 35000);
     try {
-        const response = await fetch("/polestar/charge-limit", {
+        const response = await fetch("/vehicle/charge-limit", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { ...controlHeaders, "Content-Type": "application/json" },
             body: JSON.stringify({ level }),
             signal: controller.signal,
         });
@@ -242,9 +252,9 @@ function updatePolestar(polestar, poll) {
         if (soc !== null) setText("polestar-card-soc", `${soc.toFixed(0)}%`);
         if (range !== null) setText("polestar-card-range", `${range.toFixed(0)} km`);
 
-        let status = "Polestar data unavailable";
+        let status = `${vehicleLabel} data unavailable`;
         if (polestar.verification_required) {
-            status = "Sign in at polestar.com and complete verification. The dashboard retries hourly.";
+            status = document.getElementById("polestar-card").dataset.verification;
         } else if (polestar.connected) {
             status = polestar.charging_status || "Connected";
         }
@@ -373,19 +383,20 @@ function queuePolestarPreheat() {
 
 function bindDeviceToggles() {
     function bind(button, key, action) {
-        button.setAttribute("aria-keyshortcuts", key);
         button.addEventListener("click", action);
+        if (!key || key === "H" || toggleShortcuts.has(key)) return;
+        button.shortcut = key;
+        button.setAttribute("aria-keyshortcuts", key);
         toggleShortcuts.set(key, button);
     }
 
     for (const button of chargeLimitButtons) {
-        const key = button.value === "100" ? "0" : button.value[0];
+        const key = button.value === "100" ? "0" : /^[1-9]0$/.test(button.value) ? button.value[0] : null;
         bind(button, key, () => setChargeLimit(button));
-        button.title = `Keyboard shortcut: ${key} · ${document.getElementById("polestar-limit").title}`;
+        button.title = (key ? `Keyboard shortcut: ${key} · ` : "") + document.getElementById("polestar-limit").title;
     }
-    for (const mode of WATTPILOT_MODES) {
-        const button = document.getElementById(`wattpilot-${mode.toLowerCase()}`);
-        bind(button, mode[0], () => switchWattpilotMode(mode));
+    for (const [mode, button] of modeButtons) {
+        bind(button, mode[0].toUpperCase(), () => switchWattpilotMode(mode));
     }
 }
 
@@ -421,7 +432,8 @@ async function requestPolestarPreheat() {
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), PREHEAT_REQUEST_TIMEOUT_MS);
     try {
-        const response = await fetch("/polestar/preheat", {
+        const response = await fetch("/vehicle/preheat", {
+            headers: controlHeaders,
             method: "POST", cache: "no-store", mode: "same-origin", redirect: "error",
             signal: controller.signal,
         });
@@ -503,10 +515,11 @@ function updateViessmann(viessmann) {
 
     const message = viessmann.message === "Connected" ? "" : viessmann.message;
     const statusText = message || (viessmann.authorization_required
-        ? "Connect Viessmann to restore readings"
-        : connected ? "" : "Viessmann data unavailable");
+        ? `Connect ${heatingLabel} to restore readings`
+        : connected ? "" : `${heatingLabel} data unavailable`);
     setText("viessmann-status", statusText);
-    document.getElementById("viessmann-connect").hidden = !viessmann.authorization_required;
+    const connect = document.getElementById("viessmann-connect");
+    connect.hidden = !viessmann.authorization_required || !connect.getAttribute("href");
 }
 
 function updateDeviceNotice(message) {
@@ -687,18 +700,22 @@ function updateFlowDiagram(inwardPower) {
 }
 
 function updatePowerReadings(data, carPower) {
+    const loadAvailable = data.load_available !== false && data.p_load_w !== null;
     const houseAndCarPower = Math.abs(powerFromData(data, "p_load"));
-    // The inverter's total load already includes the Wattpilot. Display the
+    // The site's total load already includes the charger. Display the
     // remainder in House so charging power is represented only once.
-    const housePower = Math.max(0, houseAndCarPower - (carPower ?? 0));
-    const solarPower = Math.abs(powerFromData(data, "p_pv"));
-    setText("p_pv", formatDisplayPower(solarPower));
+    const housePower = loadAvailable ? Math.max(0, houseAndCarPower - (carPower ?? 0)) : 0;
+    const solarAvailable = data.solar_available !== false && data.p_pv_w !== null;
+    const solarPower = solarAvailable ? Math.abs(powerFromData(data, "p_pv")) : 0;
+    document.getElementById("power-solar").dataset.available = String(solarAvailable);
+    setText("p_pv", solarAvailable ? formatDisplayPower(solarPower) : "— W");
     setText("house-power-label", carPower === null ? "Total load" : "House");
-    setText("p_load", formatDisplayPower(housePower));
+    document.getElementById("power-house").dataset.available = String(loadAvailable);
+    setText("p_load", loadAvailable ? formatDisplayPower(housePower) : "— W");
     document.getElementById("power-car").hidden = (carPower ?? 0) < MIN_ACTIVE_POWER_W;
     setText("p_car", carPower === null ? "— W" : formatDisplayPower(carPower));
 
-    // Fronius: positive P_Grid is import; negative is export.
+    // Positive grid power is import; negative is export.
     const gridPower = powerFromData(data, "p_grid");
     const gridAvailable = data.grid_available !== false;
     document.getElementById("power-grid").dataset.available = String(gridAvailable);
@@ -707,8 +724,7 @@ function updatePowerReadings(data, carPower) {
         : Math.abs(gridPower) < MIN_ACTIVE_POWER_W ? "Grid idle"
         : gridPower > 0 ? "Grid import" : "Grid export");
 
-    // This inverter reports positive P_Akku while discharging and negative
-    // P_Akku while charging.
+    // Positive battery power is discharge; negative is charge.
     const batteryPower = data.battery_power_available === false ? null : powerFromData(data, "p_batt");
     const batteryActive = batteryPower !== null && Math.abs(batteryPower) >= MIN_ACTIVE_POWER_W;
     const soc = optionalNumber(data.soc);
@@ -764,14 +780,23 @@ async function updateData() {
         const response = await fetch("/data", { cache: "no-store" });
         if (!response.ok) throw new Error(`Data request failed (${response.status})`);
         const data = await response.json();
+        if (data.dashboard_version && data.dashboard_version !== dashboardVersion) {
+            if (poll < lastHandledDataPoll) return;
+            lastHandledDataPoll = poll;
+            markCarReadingsStale();
+            window.location.reload();
+            return;
+        }
+        const vehicle = data.vehicle ?? data.polestar;
+        const charger = data.charger ?? data.wattpilot;
         if (poll < lastHandledDataPoll) {
-            if (applyPreheatSnapshot(data.polestar, poll)) refreshPreheatControl();
+            if (applyPreheatSnapshot(vehicle, poll)) refreshPreheatControl();
             return;
         }
         lastHandledDataPoll = poll;
         receivedData = true;
         updateNightPreview(data.night_preview, data.night_recording);
-        latestViessmann = data.viessmann;
+        latestViessmann = data.heating ?? data.viessmann;
         updateViessmann(latestViessmann);
         if (data.error) {
             setFlowLive(false);
@@ -779,19 +804,19 @@ async function updateData() {
             setEnergyStatus(true);
             setText("power-status", hasPowerReadings
                 ? "Inverter unavailable · showing last readings" : "Inverter unavailable");
-            markCarReadingsStale(data);
-            if (data.polestar) updatePolestar(data.polestar, poll);
-            if (data.wattpilot) updateWattpilot(data.wattpilot, poll);
+            markCarReadingsStale({ polestar: vehicle, wattpilot: charger });
+            if (vehicle) updatePolestar(vehicle, poll);
+            if (charger) updateWattpilot(charger, poll);
             updateDeviceNotice("Device readings unavailable");
             return;
         }
 
         document.getElementById("simulation-badge").hidden = !data.simulation;
         setText("simulation-badge", data.simulation_scenario || "Simulation");
-        updatePolestar(data.polestar, poll);
-        const carPower = updateWattpilot(data.wattpilot, poll);
+        updatePolestar(vehicle, poll);
+        const carPower = updateWattpilot(charger, poll);
         if (!data.stale || !hasPowerReadings) {
-            // Fronius may be stale while device telemetry is still arriving.
+            // The inverter may be stale while device telemetry is still arriving.
             updatePowerReadings(data, data.stale ? null : carPower);
             hasPowerReadings = true;
         }

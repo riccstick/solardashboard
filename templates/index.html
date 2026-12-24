@@ -19,7 +19,7 @@
     <link rel="stylesheet" href="{{ url_for('app_asset', filename='pwa.css') }}">
 </head>
 
-<body>
+<body data-dashboard-version="{{ dashboard_version }}">
 
 <main class="dashboard-layout">
     <header class="panel-header">
@@ -126,7 +126,7 @@
             </div>
             <p id="devices-empty" class="supporting-text">Waiting for readings</p>
             <div class="device-list">
-                <article id="viessmann-card" class="device" aria-label="Heat pump" hidden>
+                <article id="viessmann-card" class="device" aria-label="Heat pump" data-label="{{ heating.label }}" hidden>
                     <div class="device-heading">
                         <h3><i class="fas fa-droplet" aria-hidden="true"></i>Hot water</h3>
                         <strong id="viessmann-water" class="device-primary" title="Actual temperature / normal target" hidden></strong>
@@ -136,7 +136,7 @@
                         <span id="viessmann-activity" class="viessmann-activity" data-state="unknown" role="status">Activity unavailable</span>
                         <span id="viessmann-window" title="Scheduled window; the heat pump may not start at this time." hidden></span>
                         <span id="viessmann-status" class="viessmann-status" role="status"></span>
-                        <a id="viessmann-connect" class="viessmann-connect" href="/viessmann/connect" hidden>Connect Viessmann</a>
+                        <a id="viessmann-connect" class="viessmann-connect" href="{{ heating.connect_path }}" hidden>Connect {{ heating.label }}</a>
                     </p>
                 </article>
                 <article id="battery-device-card" class="device battery-reading" hidden>
@@ -149,10 +149,11 @@
                         <span id="battery-device-stale" hidden>Last readings</span>
                     </p>
                 </article>
-                <article id="polestar-card" class="device" hidden>
+                <article id="polestar-card" class="device" data-label="{{ vehicle.label }}"
+                         data-verification="{{ vehicle.verification_hint }}" hidden>
                     <div class="device-heading">
                         <div class="device-title-actions">
-                            <h3><i class="fas fa-car-side" aria-hidden="true"></i>Polestar</h3>
+                            <h3><i class="fas fa-car-side" aria-hidden="true"></i>{{ vehicle.label }}</h3>
                             <button id="polestar-preheat-button" class="device-button" type="button"
                                     aria-keyshortcuts="H" title="Keyboard shortcut: H" disabled hidden>Preheat</button>
                         </div>
@@ -171,7 +172,7 @@
                         </span>
                         <span id="polestar-limit" class="device-toggle" role="group" aria-label="Charge limit"
                               aria-describedby="polestar-limit-status"
-                              title="Charge limit: selecting a limit switches the car to Custom charging." hidden>
+                              title="{{ vehicle.limit_hint }}" hidden>
                             {% for level in charge_limits %}
                             <button type="button" class="device-button" value="{{ level }}" disabled aria-pressed="false"
                                     aria-label="{{ level }}%">{{ level }}</button>
@@ -180,14 +181,15 @@
                         </span>
                     </p>
                 </article>
-                <article id="wattpilot-energy-card" class="device" hidden>
+                <article id="wattpilot-energy-card" class="device" data-label="{{ charger.label }}" hidden>
                     <div class="device-heading">
-                        <h3><i class="fas fa-charging-station" aria-hidden="true"></i>Wattpilot</h3>
+                        <h3><i class="fas fa-charging-station" aria-hidden="true"></i>{{ charger.label }}</h3>
                         <strong id="wattpilot-mode" class="device-primary">
                             <span id="wattpilot-mode-label" hidden></span>
-                            <span id="wattpilot-toggle" class="device-toggle" role="group" aria-label="Wattpilot charging mode">
-                                <button id="wattpilot-eco" class="device-button" type="button" disabled aria-pressed="false">Eco</button>
-                                <button id="wattpilot-standard" class="device-button" type="button" disabled aria-pressed="false">Standard</button>
+                            <span id="wattpilot-toggle" class="device-toggle" role="group" aria-label="{{ charger.label }} charging mode">
+                                {% for mode in charger.modes %}
+                                <button id="wattpilot-{{ mode|lower }}" class="device-button" type="button" value="{{ mode }}" disabled aria-pressed="false">{{ mode }}</button>
+                                {% endfor %}
                             </span>
                         </strong>
                     </div>
@@ -210,7 +212,7 @@
         <p id="night-reason"></p>
         <p id="night-recording" class="supporting-text" hidden></p>
         <p class="supporting-text">
-            Assumes a daily 00:00–04:00 minimum charge of 3.75 kW, site time.
+            Assumes a daily {{ night_schedule }}, site time.
             No commands are sent. The inverter still follows its own settings.
         </p>
         <div class="night-example">
@@ -265,7 +267,7 @@
     </section>
 </main>
 
-<script src="{{ url_for('static', filename='js/dashboard.js', v=74) }}"></script>
+<script src="{{ url_for('static', filename='js/dashboard.js', v=76) }}"></script>
 <script src="{{ url_for('app_asset', filename='pwa.js') }}"></script>
 
 </body>

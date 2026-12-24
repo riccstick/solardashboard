@@ -1,5 +1,4 @@
 import asyncio
-import atexit
 import os
 import sqlite3
 import tempfile
@@ -20,23 +19,28 @@ from polestar_api.models.invocation import InvocationResponse, InvocationStatus
 from wattpilot_api.models import LoadMode
 from websockets.exceptions import ConnectionClosedError
 
-# Importing app.py normally starts the hardware monitor threads. Simulation mode
-# keeps unit tests hermetic and avoids network access.
-_IMPORT_TEMP_DIR = tempfile.TemporaryDirectory()
-atexit.register(_IMPORT_TEMP_DIR.cleanup)
-os.environ["SIMULATION_MODE"] = "true"
-os.environ["SIMULATION_DATABASE_PATH"] = str(
-    Path(_IMPORT_TEMP_DIR.name) / "import.db"
-)
-
-import app as dashboard  # noqa: E402
+import night_charging
+from app import dashboard_config
+from core.devices import DeviceContext, Provider
+from core.energy import DailyEnergyTracker
+from core.inverter import InverterReading
+from core.monitor import ENERGY_SUMMARY_KEYS, SolarMonitor, fetch_data
+from core.tariff import EnergyTariff, NightSchedule
+from dashboard.views import format_power
+from integrations.chargers.wattpilot import WattpilotMonitor
+from integrations.devices import VEHICLES, device_providers
+from integrations.inverters import FroniusInverter
+from integrations.vehicles import polestar
+from integrations.vehicles.polestar import PolestarMonitor
 from scripts import configure as config_wizard  # noqa: E402
+from storage.database import EnergyDatabase
+from tests.dashboard_fixture import DashboardMixin
 
 
 class EnergyDatabaseTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.database = dashboard.EnergyDatabase(
+        self.database = EnergyDatabase(
             Path(self.temp_dir.name) / "energy.db"
         )
 
@@ -53,11 +57,7 @@ class EnergyDatabaseTests(unittest.TestCase):
             "direct_solar_wh": 5_500,
         }
 
-        with (
-            patch.object(dashboard, "ELECTRICITY_PRICE_PER_KWH", 0.30),
-            patch.object(dashboard, "FEED_IN_TARIFF_PER_KWH", 0.08),
-        ):
-            summary = self.database._summary(values)
+        summary = self.database._summary(values)
 
         self.assertEqual(summary["energy_used_kwh"], 10.0)
         self.assertEqual(summary["energy_exported_kwh"], 2.0)
@@ -104,7 +104,7 @@ class EnergyDatabaseTests(unittest.TestCase):
 
     def test_week_and_month_sum_only_days_in_each_site_calendar_window(self):
         zone = ZoneInfo("Europe/Vienna")
-        database = dashboard.EnergyDatabase(Path(self.temp_dir.name) / "vienna.db", site_zone=zone)
+        database = EnergyDatabase(Path(self.temp_dir.name) / "vienna.db", site_zone=zone)
         now = datetime(2026, 12, 4, 23, 30, tzinfo=UTC)
         today = now.astimezone(zone).date()
         for days_ago, used_wh, imported_wh in (
@@ -153,7 +153,7 @@ class EnergyDatabaseTests(unittest.TestCase):
         self.assertEqual(rows[-1], {"time": rows[-1]["time"], "car": 1.5})
 
     def test_power_history_keeps_independent_battery_samples_and_repeated_hours(self):
-        db = dashboard.EnergyDatabase(self.database.path, site_zone=ZoneInfo("Europe/Vienna"))
+        db = EnergyDatabase(self.database.path, site_zone=ZoneInfo("Europe/Vienna"))
         start = datetime(2026, 10, 25, 0, tzinfo=UTC)
         db.record_battery_sample(start, car_soc=60)
         db.record_battery_sample(start + timedelta(seconds=30), battery_w=-2000, home_soc=0)
@@ -166,7 +166,7 @@ class EnergyDatabaseTests(unittest.TestCase):
         self.assertEqual(len(rows), 288)
 
     def test_wattpilot_retries_only_uncommitted_energy_in_original_buckets(self):
-        monitor = dashboard.WattpilotMonitor(None, None, self.database)
+        monitor = WattpilotMonitor(None, None, self.database)
         start = datetime(2026, 12, 19, 10, 4, 48, tzinfo=UTC)
         charging = {"status": "Charging", "power_w": 3600}
         write = self.database.add_wattpilot_energy
@@ -194,7 +194,7 @@ class EnergyDatabaseTests(unittest.TestCase):
         ])
 
     def test_wattpilot_replays_session_boundaries_and_peaks_in_order(self):
-        monitor = dashboard.WattpilotMonitor(None, None, self.database)
+        monitor = WattpilotMonitor(None, None, self.database)
         start = datetime(2026, 12, 19, 10, tzinfo=UTC)
         first = {"status": "Charging", "power_w": 3600, "session_energy_kwh": 8.0}
         second = {"status": "Charging", "power_w": 7200, "session_energy_kwh": 0.1}
@@ -256,10 +256,10 @@ class EnergyDatabaseTests(unittest.TestCase):
 class DailyEnergyTrackerTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.database = dashboard.EnergyDatabase(
+        self.database = EnergyDatabase(
             Path(self.temp_dir.name) / "tracker.db"
         )
-        self.tracker = dashboard.DailyEnergyTracker(self.database)
+        self.tracker = DailyEnergyTracker(self.database)
 
     def tearDown(self):
         self.temp_dir.cleanup()
@@ -278,6 +278,27 @@ class DailyEnergyTrackerTests(unittest.TestCase):
         self.assertEqual(result["direct_solar_today_kwh"], 0.001)
         self.assertEqual(result["self_sufficiency_today_pct"], 100.0)
 
+    def test_short_outage_is_not_integrated_after_pause(self):
+        start = datetime(2026, 7, 25, 12)
+        self.tracker.update(-3600, 3600, 0, 0, now=start)
+        self.tracker.pause()
+        resumed = self.tracker.update(-3600, 3600, 0, 0, now=start + timedelta(seconds=4))
+        self.assertEqual(resumed["energy_used_today_kwh"], 0)
+        next_reading = self.tracker.update(-3600, 3600, 0, 0, now=start + timedelta(seconds=6))
+        self.assertEqual(next_reading["energy_used_today_kwh"], 0.002)
+
+    def test_daily_and_rolling_values_use_the_site_tariff(self):
+        self.database.tariff = EnergyTariff.from_settings({
+            "ELECTRICITY_PRICE_PER_KWH": "0.50", "FEED_IN_TARIFF_PER_KWH": "0.10", "CURRENCY_SYMBOL": "£",
+        })
+        self.tracker.solar_local_wh = 2000
+        self.tracker.exported_wh = 1000
+        today = self.tracker.update(0, 0, 0, 0)
+        summary = self.database._summary({"solar_local_wh": 2000, "exported_wh": 1000})
+        self.assertEqual(today["estimated_value_today"], 1.10)
+        self.assertEqual(today["currency_symbol"], "£")
+        self.assertEqual(summary["estimated_value"], today["estimated_value_today"])
+
     def test_update_does_not_estimate_across_long_sample_gap(self):
         start = datetime(2026, 7, 25, 12)
         self.tracker.update(-2_000, 500, 1_500, 0, now=start)
@@ -290,7 +311,7 @@ class DailyEnergyTrackerTests(unittest.TestCase):
         self.assertEqual(result["energy_imported_today_kwh"], 0.0)
 
 
-class NightChargingPreviewTests(unittest.TestCase):
+class NightChargingPreviewTests(DashboardMixin, unittest.TestCase):
     def setUp(self):
         self.zone = ZoneInfo("Europe/Vienna")
         self.midnight = datetime(2026, 12, 19, 0, tzinfo=self.zone)
@@ -298,9 +319,37 @@ class NightChargingPreviewTests(unittest.TestCase):
 
     def observe(self, now, status="Charging", power=7200):
         reading = {"configured": True, "connected": True, "status": status, "power_w": power}
-        dashboard.night_charging.track_session(self.charger, reading, now)
+        night_charging.track_session(self.charger, reading, now)
         self.charger = reading
-        return dashboard.night_charging.preview({"wattpilot": reading}, now)["action"]
+        return night_charging.preview({"wattpilot": reading}, now)["action"]
+
+    def test_custom_window_wraps_midnight_and_preserves_a_continuing_session(self):
+        schedule = NightSchedule.from_settings({
+            "NIGHT_CHARGING_START": "22:45", "NIGHT_CHARGING_END": "01:15", "NIGHT_CHARGING_MIN_W": "2100",
+        })
+        self.assertEqual(schedule.label, "22:45–01:15 minimum charge of 2.1 kW")
+        with self.site_config(schedule=schedule), self.app.test_client() as client:
+            html = client.get("/").get_data(as_text=True)
+            self.assertIn(schedule.label, html)
+            self.assertIn("01:30 · Still charging from overnight", html)
+        for offset, expected in ((-76, "Normal operation"), (-75, "Hold home battery"),
+                                 (0, "Hold home battery"), (74, "Hold home battery"),
+                                 (75, "Block discharge"), (76, "Normal operation")):
+            now = self.midnight + timedelta(minutes=offset)
+            if offset == 74:
+                now += timedelta(seconds=59)
+            reading = {"configured": True, "connected": True, "status": "Charging", "power_w": 7200}
+            night_charging.track_session(self.charger, reading, now, schedule=schedule)
+            self.charger = reading
+            preview = night_charging.preview({"charger": reading}, now, schedule=schedule)
+            self.assertEqual(preview["action"], expected, now)
+
+    def test_invalid_schedule_rejected(self):
+        for settings in ({"NIGHT_CHARGING_END": "00:00"}, {"NIGHT_CHARGING_START": "24:00"},
+                         {"NIGHT_CHARGING_END": "04:60"}, {"NIGHT_CHARGING_MIN_W": "-1"},
+                         {"NIGHT_CHARGING_MIN_W": "3.75"}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                NightSchedule.from_settings(settings)
 
     def test_midnight_and_early_finish(self):
         self.assertEqual(self.observe(self.midnight - timedelta(seconds=1)), "Normal operation")
@@ -333,9 +382,9 @@ class NightChargingPreviewTests(unittest.TestCase):
         for data in ({"wattpilot": {**self.charger, "connected": False}},
                      {"wattpilot": self.charger, "stale": True},
                      {"wattpilot": self.charger, "error": "offline"}):
-            self.assertEqual(dashboard.night_charging.preview(data, now)["action"], "No recommendation")
+            self.assertEqual(night_charging.preview(data, now)["action"], "No recommendation")
         later = now + timedelta(seconds=11)
-        preview = dashboard.night_charging.preview({"wattpilot": self.charger}, later)
+        preview = night_charging.preview({"wattpilot": self.charger}, later)
         self.assertEqual(preview["action"], "No recommendation")
 
     def test_dashboard_preview_and_examples_are_read_only(self):
@@ -344,13 +393,13 @@ class NightChargingPreviewTests(unittest.TestCase):
         solar.snapshot.return_value = {"p_pv": 0, "p_grid": 8000, "p_load": -8000, "p_batt": 0}
         charger = Mock()
         charger.snapshot.return_value = self.charger
-        with (patch.object(dashboard, "SIMULATION_MODE", False),
-              patch.object(dashboard, "SITE_TIMEZONE", self.zone),
-              patch.object(dashboard, "solar_monitor", solar),
-              patch.object(dashboard, "wattpilot", charger),
-              patch.object(dashboard, "viessmann", Mock(snapshot=Mock(return_value={}))),
+        with (self.site_config(simulation=False),
+              patch.object(self.runtime.database, "site_zone", self.zone),
+              patch.object(self.runtime, "monitor", solar),
+              patch.object(self.runtime, "charger", charger),
+              patch.object(self.runtime, "heat_pump", Mock(snapshot=Mock(return_value={}))),
               patch("app.datetime") as clock,
-              dashboard.app.test_client() as client):
+              self.app.test_client() as client):
             clock.now.side_effect = lambda zone: self.midnight.astimezone(zone)
             html = client.get("/").get_data(as_text=True)
             self.assertIn("Preview only", html)
@@ -361,10 +410,10 @@ class NightChargingPreviewTests(unittest.TestCase):
             self.assertEqual(solar.method_calls, [call.snapshot()])
 
 
-class WattpilotModeTests(unittest.IsolatedAsyncioTestCase):
+class WattpilotModeTests(DashboardMixin, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.charger = Mock(connected=True, mode=LoadMode.ECO, set_mode=AsyncMock())
-        self.monitor = dashboard.WattpilotMonitor(None, None, Mock())
+        self.monitor = WattpilotMonitor(None, None, Mock())
         self.monitor.database.wattpilot_energy_summary.return_value = {}
         self.monitor.connection = (asyncio.get_running_loop(), self.charger)
         self.monitor.data = {"configured": True, "connected": True, "mode": "Eco"}
@@ -440,7 +489,7 @@ class WattpilotModeTests(unittest.IsolatedAsyncioTestCase):
         async def sample(delay):
             self.assertEqual(delay, 1)
             data = {"wattpilot": self.monitor.telemetry()}
-            actions.append(dashboard.night_charging.preview(data, clock.now.return_value)["action"])
+            actions.append(night_charging.preview(data, clock.now.return_value)["action"])
             if len(actions) == 4:
                 raise asyncio.CancelledError
             seconds, name = [(0, "nrg"), (11, "lmo"), (12, "nrg")][len(actions) - 1]
@@ -449,8 +498,8 @@ class WattpilotModeTests(unittest.IsolatedAsyncioTestCase):
             callback(name, None)
 
         with (patch("wattpilot_api.Wattpilot", return_value=self.charger),
-              patch("app.datetime") as clock,
-              patch("app.asyncio.sleep", side_effect=sample),
+              patch("integrations.chargers.wattpilot.datetime") as clock,
+              patch("integrations.chargers.wattpilot.asyncio.sleep", side_effect=sample),
               self.assertRaises(asyncio.CancelledError)):
             clock.now.return_value = start
             await self.monitor._connection_loop()
@@ -477,8 +526,8 @@ class WattpilotModeTests(unittest.IsolatedAsyncioTestCase):
             self.charger.power += 1
 
         with (patch("wattpilot_api.Wattpilot", return_value=self.charger),
-              patch("app.datetime") as clock,
-              patch("app.asyncio.sleep", side_effect=sample),
+              patch("integrations.chargers.wattpilot.datetime") as clock,
+              patch("integrations.chargers.wattpilot.asyncio.sleep", side_effect=sample),
               self.assertRaises(asyncio.CancelledError)):
             clock.now.side_effect = [start + timedelta(seconds=i) for i in (1, 2, 3)]
             await self.monitor._connection_loop()
@@ -495,11 +544,11 @@ class WattpilotModeTests(unittest.IsolatedAsyncioTestCase):
             sqlite3.OperationalError("database is locked"), totals,
         ]
         solar = Mock(snapshot=Mock(side_effect=lambda: dict(p_pv=900, p_grid=0, p_load=-900, p_batt=0)))
-        with (patch.object(dashboard, "SIMULATION_MODE", False),
-              patch.object(dashboard, "wattpilot", self.monitor),
-              patch.object(dashboard, "solar_monitor", solar),
-              patch.object(dashboard, "viessmann", Mock(snapshot=Mock(return_value={"connected": True}))),
-              dashboard.app.test_client() as client):
+        with (self.site_config(simulation=False),
+              patch.object(self.runtime, "charger", self.monitor),
+              patch.object(self.runtime, "monitor", solar),
+              patch.object(self.runtime, "heat_pump", Mock(snapshot=Mock(return_value={"connected": True}))),
+              self.app.test_client() as client):
             response = client.get("/data")
             self.assertEqual(response.status_code, 200)
             data = response.get_json()
@@ -519,28 +568,27 @@ class WattpilotModeTests(unittest.IsolatedAsyncioTestCase):
         monitor.snapshot.return_value = self.monitor.snapshot()
         solar = Mock()
         solar.snapshot.side_effect = lambda: {"error": "Inverter unavailable"}
-        origin = {"Origin": "http://localhost"}
+        origin = self.control_headers()
         path = "/wattpilot/mode"
-        with (patch.dict(dashboard.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": True}),
-              patch.object(dashboard, "SIMULATION_MODE", False),
-              patch.object(dashboard, "POLESTAR_PREHEAT_ENABLED", False),
-              patch.object(dashboard, "wattpilot", monitor),
-              patch.object(dashboard, "solar_monitor", solar),
-              patch.object(dashboard, "viessmann", Mock(snapshot=Mock(return_value={}))),
-              dashboard.app.test_client() as client):
+        with (patch.dict(self.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": True}),
+              self.site_config(simulation=False, preheat_enabled=False),
+              patch.object(self.runtime, "charger", monitor),
+              patch.object(self.runtime, "monitor", solar),
+              patch.object(self.runtime, "heat_pump", Mock(snapshot=Mock(return_value={}))),
+              self.app.test_client() as client):
             self.assertTrue(client.get("/data").get_json()["wattpilot"]["mode_allowed"])
             self.assertEqual(client.get(path).status_code, 405)
             for body in ({}, [], {"mode": 4}, {"mode": "Next trip"}, {"mode": ["Eco"]}):
                 self.assertEqual(client.post(path, headers=origin, json=body).status_code, 400)
-            for headers in ({}, {"Origin": "https://example.org"}, {**origin, "Via": "proxy"}):
+            for headers in ({}, self.control_headers("https://example.org"), {**origin, "Via": "proxy"}):
                 self.assertEqual(client.post(path, headers=headers, json={"mode": "Eco"}).status_code, 403)
             remote = {"REMOTE_ADDR": "192.0.2.1"}
             self.assertFalse(client.get("/data", environ_base=remote).get_json()["wattpilot"]["mode_allowed"])
             self.assertEqual(client.post(path, headers=origin, json={"mode": "Eco"},
                                          environ_base=remote).status_code, 403)
-            with patch.object(dashboard, "SIMULATION_MODE", True):
+            with self.site_config(simulation=True):
                 self.assertEqual(client.post(path, headers=origin, json={"mode": "Eco"}).status_code, 403)
-            with patch.dict(dashboard.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": False}):
+            with patch.dict(self.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": False}):
                 self.assertEqual(client.post(path, headers=origin, json={"mode": "Eco"}).status_code, 403)
             monitor.request_mode.assert_not_called()
             for mode in ("Eco", "Standard"):
@@ -560,7 +608,7 @@ class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch("polestar_api.grpc._retry_delay", return_value=0):
             with self.assertRaises(OSError):
-                await dashboard.start_climate_once(Mock(_connection=connection), "TEST-VIN")
+                await polestar.start_climate_once(Mock(_connection=connection), "TEST-VIN")
 
         connection.channel.request.assert_called_once()
         self.assertEqual(connection.channel.request.call_args.args[0], "/test/ClimatizationStart")
@@ -581,18 +629,18 @@ class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
             channel=Mock(request=Mock(return_value=stream)),
             get_metadata=AsyncMock(return_value={"vin": "TEST-VIN"}),
         )
-        result = await dashboard.start_climate_once(Mock(_connection=connection), "TEST-VIN")
+        result = await polestar.start_climate_once(Mock(_connection=connection), "TEST-VIN")
         self.assertEqual(result.response.status, InvocationStatus.SUCCESS)
         stream.send_message.assert_awaited_once()
 
     async def test_preheat_targets_only_the_selected_car_and_distinguishes_pending(self):
-        with patch.object(dashboard.threading.Thread, "start"):
-            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused", vin="selected")
+        with patch.object(polestar.threading.Thread, "start"):
+            monitor = PolestarMonitor("driver@example.invalid", "unused", vin="selected")
         idle = ClimatizationInfo(running_status=ClimatizationRunningStatus.IDLE)
         car = Mock(vin="SELECTED", get_climate=AsyncMock(return_value=idle))
         api = Mock(get_vehicles=AsyncMock(return_value=[Mock(vin="OTHER"), car]))
         with (patch("polestar_api.PolestarApi") as client,
-              patch.object(dashboard, "start_climate_once", new_callable=AsyncMock) as send):
+              patch.object(polestar, "start_climate_once", new_callable=AsyncMock) as send):
             client.return_value.__aenter__.return_value = api
             send.return_value = ClimatizationResponse(
                 response=InvocationResponse(status=InvocationStatus.DELIVERED),
@@ -603,11 +651,11 @@ class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
         send.assert_awaited_once_with(api, "SELECTED", on_dispatch=None)
 
     async def test_preheat_does_not_send_without_verified_climate_status(self):
-        with patch.object(dashboard.threading.Thread, "start"):
-            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        with patch.object(polestar.threading.Thread, "start"):
+            monitor = PolestarMonitor("driver@example.invalid", "unused")
         for reply in (None, TimeoutError("Climate read timed out")):
             with (self.subTest(reply=reply), patch("polestar_api.PolestarApi") as client,
-                  patch.object(dashboard, "start_climate_once", new_callable=AsyncMock) as send):
+                  patch.object(polestar, "start_climate_once", new_callable=AsyncMock) as send):
                 car = Mock(vin="TEST-VIN", get_climate=AsyncMock(side_effect=[reply]))
                 client.return_value.__aenter__.return_value = Mock(get_vehicles=AsyncMock(return_value=[car]))
                 message, status = await monitor._start_preheat()
@@ -616,12 +664,12 @@ class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
                 send.assert_not_awaited()
 
     async def test_preheat_does_not_send_if_parking_climate_is_already_running(self):
-        with patch.object(dashboard.threading.Thread, "start"):
-            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        with patch.object(polestar.threading.Thread, "start"):
+            monitor = PolestarMonitor("driver@example.invalid", "unused")
         climate = ClimatizationInfo(running_status=ClimatizationRunningStatus.ACTIVE)
         car = Mock(vin="TEST-VIN", get_climate=AsyncMock(return_value=climate))
         with (patch("polestar_api.PolestarApi") as client,
-              patch.object(dashboard, "start_climate_once", new_callable=AsyncMock) as send):
+              patch.object(polestar, "start_climate_once", new_callable=AsyncMock) as send):
             client.return_value.__aenter__.return_value = Mock(get_vehicles=AsyncMock(return_value=[car]))
             _, status = await monitor._start_preheat()
         self.assertEqual(status, 409)
@@ -629,20 +677,20 @@ class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
         send.assert_not_awaited()
 
     async def test_cached_active_reads_do_not_extend_the_preheat_lock(self):
-        with patch.object(dashboard.threading.Thread, "start"):
-            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        with patch.object(polestar.threading.Thread, "start"):
+            monitor = PolestarMonitor("driver@example.invalid", "unused")
         start = 100
         deadline = start + monitor.PREHEAT_STATUS_EXPIRY_SECONDS
-        with patch.object(dashboard.time, "monotonic", return_value=start):
+        with patch.object(polestar.time, "monotonic", return_value=start):
             monitor._record_preheat_state("running")
-        with patch.object(dashboard.time, "monotonic", return_value=deadline - 1):
+        with patch.object(polestar.time, "monotonic", return_value=deadline - 1):
             monitor._record_preheat_state("running")
             self.assertEqual(monitor.snapshot()["preheat_state"], "running")
         climate = ClimatizationInfo(running_status=ClimatizationRunningStatus.ACTIVE)
         car = Mock(vin="TEST-VIN", get_climate=AsyncMock(return_value=climate))
-        with (patch.object(dashboard.time, "monotonic", return_value=deadline + 1),
+        with (patch.object(polestar.time, "monotonic", return_value=deadline + 1),
               patch("polestar_api.PolestarApi") as client,
-              patch.object(dashboard, "start_climate_once", new_callable=AsyncMock) as send):
+              patch.object(polestar, "start_climate_once", new_callable=AsyncMock) as send):
             client.return_value.__aenter__.return_value = Mock(get_vehicles=AsyncMock(return_value=[car]))
             self.assertEqual(monitor.snapshot()["preheat_state"], "unknown")
             message, status = await monitor._start_preheat()
@@ -659,10 +707,10 @@ class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
         first = Mock(vin="FIRST")
         second = Mock(vin="SECOND")
         for vin, vehicles in (("WRONG", [first]), (None, [first, second])):
-            with (self.subTest(vin=vin), patch.object(dashboard.threading.Thread, "start"),
+            with (self.subTest(vin=vin), patch.object(polestar.threading.Thread, "start"),
                   patch("polestar_api.PolestarApi") as client,
-                  patch.object(dashboard, "start_climate_once", new_callable=AsyncMock) as send):
-                monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused", vin=vin)
+                  patch.object(polestar, "start_climate_once", new_callable=AsyncMock) as send):
+                monitor = PolestarMonitor("driver@example.invalid", "unused", vin=vin)
                 client.return_value.__aenter__.return_value = Mock(
                     get_vehicles=AsyncMock(return_value=vehicles),
                 )
@@ -677,8 +725,8 @@ class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
         async def stalled_read():
             await asyncio.Event().wait()
 
-        with patch.object(dashboard.threading.Thread, "start"):
-            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        with patch.object(polestar.threading.Thread, "start"):
+            monitor = PolestarMonitor("driver@example.invalid", "unused")
         climate = ClimatizationInfo(running_status=ClimatizationRunningStatus.ACTIVE)
         car = Mock(vin="TEST-VIN", get_battery=AsyncMock(side_effect=stalled_read),
                    get_climate=AsyncMock(return_value=climate))
@@ -701,8 +749,8 @@ class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
         class StopPolling(Exception):
             pass
 
-        with patch.object(dashboard.threading.Thread, "start"):
-            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        with patch.object(polestar.threading.Thread, "start"):
+            monitor = PolestarMonitor("driver@example.invalid", "unused")
         monitor._record_preheat_state("starting", requested=True)
         idle = ClimatizationInfo(running_status=ClimatizationRunningStatus.IDLE)
         active = ClimatizationInfo(running_status=ClimatizationRunningStatus.ACTIVE)
@@ -729,8 +777,8 @@ class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
         class StopPolling(Exception):
             pass
 
-        with patch.object(dashboard.threading.Thread, "start"):
-            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        with patch.object(polestar.threading.Thread, "start"):
+            monitor = PolestarMonitor("driver@example.invalid", "unused")
         car = Mock(vin="test-car", get_battery=AsyncMock(return_value=Battery(charge_level=57)),
                    get_climate=AsyncMock(return_value=None))
         connected_api = Mock(get_vehicles=AsyncMock(return_value=[car]))
@@ -763,10 +811,10 @@ class PolestarMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshots[3]["soc"], 57)
 
 
-class PolestarChargeLimitTests(unittest.TestCase):
+class PolestarChargeLimitTests(DashboardMixin, unittest.TestCase):
     def setUp(self):
-        with patch.object(dashboard.threading.Thread, "start"):
-            self.monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused", vin="selected")
+        with patch.object(polestar.threading.Thread, "start"):
+            self.monitor = PolestarMonitor("driver@example.invalid", "unused", vin="selected")
         self.car = Mock(
             vin="SELECTED", get_battery=AsyncMock(return_value=Battery(charge_level=57)),
             get_climate=AsyncMock(return_value=None),
@@ -885,17 +933,17 @@ class PolestarChargeLimitTests(unittest.TestCase):
 
     def test_local_route_matches_the_six_selectable_limits(self):
         path = "/polestar/charge-limit"
-        origin = {"Origin": "http://localhost"}
-        with (patch.dict(dashboard.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": True}),
-              patch.object(dashboard, "SIMULATION_MODE", False),
-              patch.object(dashboard, "polestar", self.monitor),
+        origin = self.control_headers()
+        with (patch.dict(self.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": True}),
+              self.site_config(simulation=False),
+              patch.object(self.runtime, "vehicle", self.monitor),
               patch.object(self.monitor, "request_charge_limit", return_value=("Requested", 202)) as send,
-              dashboard.app.test_client() as client):
+              self.app.test_client() as client):
             self.assertEqual(client.get(path).status_code, 405)
             self.assertEqual(client.post(path, json={"level": 80}).status_code, 403)
             self.assertEqual(client.post(path, headers=origin, json={"level": 80},
                                          environ_base={"REMOTE_ADDR": "192.0.2.1"}).status_code, 403)
-            with patch.object(dashboard, "SIMULATION_MODE", True):
+            with self.site_config(simulation=True):
                 self.assertEqual(client.post(path, headers=origin, json={"level": 80}).status_code, 403)
             for value in (None, True, 40, 55, 110, "80", 80.0, [80]):
                 self.assertEqual(client.post(path, headers=origin, json={"level": value}).status_code, 400)
@@ -905,9 +953,9 @@ class PolestarChargeLimitTests(unittest.TestCase):
                 send.assert_called_with(value)
 
 
-class PolestarPreheatTests(unittest.TestCase):
+class PolestarPreheatTests(DashboardMixin, unittest.TestCase):
     def setUp(self):
-        local_bind = patch.dict(dashboard.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": True})
+        local_bind = patch.dict(self.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": True})
         local_bind.start()
         self.addCleanup(local_bind.stop)
 
@@ -921,11 +969,10 @@ class PolestarPreheatTests(unittest.TestCase):
         viessmann.snapshot.return_value = {"configured": False}
         solar = Mock()
         solar.snapshot.side_effect = lambda: {"error": "Inverter unavailable"}
-        with (patch.object(dashboard, "SIMULATION_MODE", False),
-              patch.object(dashboard, "POLESTAR_PREHEAT_ENABLED", True),
-              patch.object(dashboard, "polestar", monitor),
-              patch.object(dashboard, "viessmann", viessmann),
-              patch.object(dashboard, "solar_monitor", solar), dashboard.app.test_client() as client):
+        with (self.site_config(simulation=False, preheat_enabled=True),
+              patch.object(self.runtime, "vehicle", monitor),
+              patch.object(self.runtime, "heat_pump", viessmann),
+              patch.object(self.runtime, "monitor", solar), self.app.test_client() as client):
             local = client.get("/data", base_url="http://127.0.0.1").get_json()
             remote = client.get("/data", base_url="http://127.0.0.1",
                                 environ_base={"REMOTE_ADDR": "192.0.2.1"}).get_json()
@@ -943,9 +990,8 @@ class PolestarPreheatTests(unittest.TestCase):
             "preheat_state": "starting", "preheat_pending": False, "preheat_revision": 24,
             "preheat_instance_id": "test-run", "verification_required": False,
         }
-        with (patch.object(dashboard, "SIMULATION_MODE", False),
-              patch.object(dashboard, "POLESTAR_PREHEAT_ENABLED", True),
-              patch.object(dashboard, "polestar", monitor), dashboard.app.test_client() as client):
+        with (self.site_config(simulation=False, preheat_enabled=True),
+              patch.object(self.runtime, "vehicle", monitor), self.app.test_client() as client):
             route = "/polestar/preheat"
             self.assertEqual(client.get(route).status_code, 405)
             for base, origin, addr in (
@@ -955,13 +1001,15 @@ class PolestarPreheatTests(unittest.TestCase):
                 ("http://localhost", "http://localhost", "192.0.2.1"),
             ):
                 with self.subTest(base=base, origin=origin, addr=addr):
-                    headers = {"Origin": origin} if origin else {}
+                    headers = self.control_headers(origin)
+                    if not origin:
+                        del headers["Origin"]
                     response = client.post(route, base_url=base, headers=headers,
                                            environ_base={"REMOTE_ADDR": addr})
                     self.assertEqual(response.status_code, 403)
             monitor.request_preheat.assert_not_called()
             base_url = "http://localhost:8000"
-            headers = {"Origin": base_url}
+            headers = self.control_headers(base_url)
             self.assertEqual(client.post(route + "/authorize", base_url=base_url, headers=headers).status_code, 404)
             response = client.post(route, base_url=base_url, headers=headers)
             self.assertEqual(response.status_code, 200)
@@ -974,19 +1022,18 @@ class PolestarPreheatTests(unittest.TestCase):
             monitor.request_preheat.assert_called_once_with()
 
     def test_preheat_post_and_data_share_order_and_verification_status(self):
-        with patch.object(dashboard.threading.Thread, "start"):
-            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        with patch.object(polestar.threading.Thread, "start"):
+            monitor = PolestarMonitor("driver@example.invalid", "unused")
         viessmann = Mock(snapshot=Mock(return_value={"configured": False}))
         solar = Mock(snapshot=Mock(side_effect=lambda: {"error": "Inverter unavailable"}))
-        with (patch.object(dashboard, "SIMULATION_MODE", False),
-              patch.object(dashboard, "POLESTAR_PREHEAT_ENABLED", True),
-              patch.object(dashboard, "polestar", monitor),
-              patch.object(dashboard, "viessmann", viessmann),
-              patch.object(dashboard, "solar_monitor", solar),
+        with (self.site_config(simulation=False, preheat_enabled=True),
+              patch.object(self.runtime, "vehicle", monitor),
+              patch.object(self.runtime, "heat_pump", viessmann),
+              patch.object(self.runtime, "monitor", solar),
               patch.object(monitor, "_start_preheat", side_effect=MfaRequiredError("Private detail")),
-              dashboard.app.test_client() as client):
+              self.app.test_client() as client):
             before = client.get("/data").get_json()["polestar"]
-            post = client.post("/polestar/preheat", headers={"Origin": "http://localhost"})
+            post = client.post("/polestar/preheat", headers=self.control_headers())
             after = client.get("/data").get_json()["polestar"]
 
         self.assertEqual(post.status_code, 409)
@@ -1003,32 +1050,29 @@ class PolestarPreheatTests(unittest.TestCase):
         monitor = Mock()
         for simulation, enabled in ((True, True), (False, False)):
             with (self.subTest(simulation=simulation, enabled=enabled),
-                  patch.object(dashboard, "SIMULATION_MODE", simulation),
-                  patch.object(dashboard, "POLESTAR_PREHEAT_ENABLED", enabled),
-                  patch.object(dashboard, "polestar", monitor), dashboard.app.test_client() as client):
-                self.assertEqual(client.post("/polestar/preheat", headers={
-                    "Origin": "http://localhost",
-                }).status_code, 403)
+                  self.site_config(simulation=simulation, preheat_enabled=enabled),
+                  patch.object(self.runtime, "vehicle", monitor), self.app.test_client() as client):
+                response = client.post("/polestar/preheat", headers=self.control_headers())
+                self.assertEqual(response.status_code, 403)
         monitor.request_preheat.assert_not_called()
 
     def test_preheat_rejects_forwarded_requests_and_unknown_or_nonlocal_bind(self):
         monitor = Mock()
-        with (patch.object(dashboard, "SIMULATION_MODE", False),
-              patch.object(dashboard, "POLESTAR_PREHEAT_ENABLED", True),
-              patch.object(dashboard, "polestar", monitor),
-              dashboard.app.test_client() as client):
+        with (self.site_config(simulation=False, preheat_enabled=True),
+              patch.object(self.runtime, "vehicle", monitor),
+              self.app.test_client() as client):
             route = "/polestar/preheat"
-            headers = {"Origin": "http://localhost"}
+            headers = self.control_headers()
             for name in ("Forwarded", "X-Forwarded-For", "X-Forwarded-Proto", "X-Real-IP", "Via"):
                 with self.subTest(header=name):
                     self.assertEqual(client.post(route, headers={**headers, name: "test"}).status_code, 403)
-            with patch.dict(dashboard.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": False}):
+            with patch.dict(self.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": False}):
                 self.assertEqual(client.post(route, headers=headers).status_code, 403)
         monitor.request_preheat.assert_not_called()
 
     def test_preheat_reports_mfa_without_retrying_or_starting_cooldown(self):
-        with patch.object(dashboard.threading.Thread, "start"):
-            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        with patch.object(polestar.threading.Thread, "start"):
+            monitor = PolestarMonitor("driver@example.invalid", "unused")
         with patch.object(monitor, "_start_preheat", new_callable=AsyncMock) as start:
             start.side_effect = MfaRequiredError("Private provider details")
             message, status = monitor.request_preheat()
@@ -1041,8 +1085,8 @@ class PolestarPreheatTests(unittest.TestCase):
             start.assert_awaited_once()
 
     def test_only_dispatched_preheat_attempts_consume_cooldown(self):
-        with patch.object(dashboard.threading.Thread, "start"):
-            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        with patch.object(polestar.threading.Thread, "start"):
+            monitor = PolestarMonitor("driver@example.invalid", "unused")
         idle = ClimatizationInfo(running_status=ClimatizationRunningStatus.IDLE)
         car = Mock(vin="TEST-VIN", get_climate=AsyncMock(side_effect=[TimeoutError, idle]))
 
@@ -1051,7 +1095,7 @@ class PolestarPreheatTests(unittest.TestCase):
             return ClimatizationResponse(response=InvocationResponse(status=InvocationStatus.CAR_OFFLINE))
 
         with (patch("polestar_api.PolestarApi") as client,
-              patch.object(dashboard, "start_climate_once", side_effect=send_offline) as send):
+              patch.object(polestar, "start_climate_once", side_effect=send_offline) as send):
             client.return_value.__aenter__.return_value = Mock(get_vehicles=AsyncMock(return_value=[car]))
             self.assertEqual(monitor.request_preheat()[1], 503)
             self.assertEqual(monitor.preheat_retry_at, 0)
@@ -1061,8 +1105,8 @@ class PolestarPreheatTests(unittest.TestCase):
             send.assert_awaited_once()
 
     def test_preheat_reports_pending_until_accepted_then_wakes_the_poller(self):
-        with patch.object(dashboard.threading.Thread, "start"):
-            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        with patch.object(polestar.threading.Thread, "start"):
+            monitor = PolestarMonitor("driver@example.invalid", "unused")
         monitor._record_preheat_state("idle")
         replies = []
 
@@ -1084,22 +1128,22 @@ class PolestarPreheatTests(unittest.TestCase):
             self.assertEqual(monitor.request_preheat()[1], 409)
             start.assert_awaited_once()
 
-        with patch.object(dashboard.time, "monotonic", return_value=monitor.preheat_start_until + 1):
+        with patch.object(polestar.time, "monotonic", return_value=monitor.preheat_start_until + 1):
             self.assertEqual(monitor.snapshot()["preheat_state"], "unconfirmed")
         expired = monitor.preheat_started_at + monitor.PREHEAT_STATUS_EXPIRY_SECONDS + 1
-        with patch.object(dashboard.time, "monotonic", return_value=expired):
+        with patch.object(polestar.time, "monotonic", return_value=expired):
             self.assertEqual(monitor.snapshot()["preheat_state"], "unknown")
             monitor._record_preheat_state("idle")
             self.assertEqual(monitor.snapshot()["preheat_state"], "idle")
 
     def test_preheat_revision_restarts_with_a_new_instance_after_clock_moves_back(self):
-        with (patch.object(dashboard.threading.Thread, "start"),
-              patch.object(dashboard.time, "time_ns", return_value=2_000_000) as clock):
-            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        with (patch.object(polestar.threading.Thread, "start"),
+              patch.object(polestar.time, "time_ns", return_value=2_000_000) as clock):
+            monitor = PolestarMonitor("driver@example.invalid", "unused")
             first = monitor.snapshot()
             clock.return_value = 1_000_000
             second = monitor.snapshot()
-            restarted = dashboard.PolestarMonitor("driver@example.invalid", "unused").snapshot()
+            restarted = PolestarMonitor("driver@example.invalid", "unused").snapshot()
         self.assertEqual([first["preheat_revision"], second["preheat_revision"], restarted["preheat_revision"]],
                          [1, 2, 1])
         self.assertEqual(first["preheat_instance_id"], second["preheat_instance_id"])
@@ -1109,9 +1153,9 @@ class PolestarPreheatTests(unittest.TestCase):
         for failed_at, error, expected_status in (
             ("metadata", TimeoutError, 504), ("stream", TimeoutError, 504), ("stream", OSError, 502),
         ):
-            with (self.subTest(failed_at=failed_at, error=error), patch.object(dashboard.threading.Thread, "start"),
+            with (self.subTest(failed_at=failed_at, error=error), patch.object(polestar.threading.Thread, "start"),
                   patch("polestar_api.PolestarApi") as client):
-                monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+                monitor = PolestarMonitor("driver@example.invalid", "unused")
                 idle = ClimatizationInfo(running_status=ClimatizationRunningStatus.IDLE)
                 car = Mock(vin="TEST-VIN", get_climate=AsyncMock(return_value=idle))
                 stream = AsyncMock()
@@ -1143,15 +1187,15 @@ class PolestarPreheatTests(unittest.TestCase):
                         connection.channel.request.assert_called_once()
 
     def test_confirmed_early_end_clears_preheat_cooldown(self):
-        with patch.object(dashboard.threading.Thread, "start"):
-            monitor = dashboard.PolestarMonitor("driver@example.invalid", "unused")
+        with patch.object(polestar.threading.Thread, "start"):
+            monitor = PolestarMonitor("driver@example.invalid", "unused")
         async def accept(*, on_dispatch):
             on_dispatch()
             return "Requested.", 202
 
         with patch.object(monitor, "_start_preheat", side_effect=accept) as start:
             self.assertEqual(monitor.request_preheat()[1], 202)
-            self.assertGreater(monitor.preheat_retry_at, dashboard.time.monotonic())
+            self.assertGreater(monitor.preheat_retry_at, polestar.time.monotonic())
             monitor._record_preheat_state("running")
             monitor._record_preheat_state("idle")
             self.assertEqual(monitor.snapshot()["preheat_state"], "idle")
@@ -1163,10 +1207,10 @@ class NightRecordingTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.db = dashboard.EnergyDatabase(Path(directory.name) / "night.db",
+        self.db = EnergyDatabase(Path(directory.name) / "night.db",
                                            site_zone=ZoneInfo("Europe/Vienna"))
         self.start = datetime(2026, 12, 18, 23, tzinfo=UTC)
-        self.charger = dashboard.WattpilotMonitor(None, None, self.db)
+        self.charger = WattpilotMonitor(None, None, self.db)
         self.charger.data = {"configured": True, "connected": True, "status": "Charging",
                              "power_w": 7200, "observed_at": self.start.timestamp()}
         self.solar = {"p_grid": 11000, "grid_available": True, "soc": 42,
@@ -1174,32 +1218,53 @@ class NightRecordingTests(unittest.TestCase):
         self.monitor = self.restart()
 
     def restart(self):
-        with patch.object(dashboard.threading, "Thread"):
-            return dashboard.SolarMonitor(Mock(database=self.db, update=Mock(return_value={})),
-                                          charger=self.charger)
+        return SolarMonitor(Mock(database=self.db, update=Mock(return_value={})),
+                            inverter=Mock(), charger=self.charger, start_thread=False)
 
     def samples(self):
         with self.db.connect() as connection:
             return connection.execute("SELECT * FROM night_charging_samples ORDER BY sample_at").fetchall()
 
+    def test_recording_uses_custom_site_window(self):
+        self.monitor.schedule = NightSchedule.from_settings({"NIGHT_CHARGING_START": "00:30"})
+        self.monitor._record_night(self.solar, self.start)
+        self.assertEqual(self.samples()[0]["action"], "Normal operation")
+
+    def test_charger_failure_keeps_solar_live_and_retries_within_the_minute(self):
+        self.monitor.inverter.read.return_value = InverterReading(
+            solar_w=500, grid_w=7000, battery_w=0, battery_soc_pct=42,
+        )
+        with (patch("core.monitor.datetime", wraps=datetime) as clock,
+              patch.object(self.charger, "telemetry", side_effect=[TimeoutError("offline"), self.charger.data])):
+            clock.now.return_value = self.start
+            self.monitor.poll_once()
+            self.assertEqual(self.monitor.snapshot()["p_pv"], 500)
+            self.assertFalse(self.monitor.snapshot()["stale"])
+            self.monitor.tracker.update.assert_called_once()
+            self.assertEqual(self.samples(), [])
+            clock.now.return_value += timedelta(seconds=2)
+            self.monitor.poll_once()
+        self.assertEqual(self.monitor.tracker.update.call_count, 2)
+        sample, = self.samples()
+        self.assertEqual(sample["car_w"], 7200)
+        self.assertEqual(sample["action"], "Hold home battery")
+
     def test_background_records_before_display_fallback_without_browser(self):
         later = self.start + timedelta(minutes=1)
 
-        def advance_minute(_):
-            if clock.now.return_value == later:
-                raise StopIteration
-            clock.now.return_value = later
-
-        with (patch.object(dashboard, "fetch_data", side_effect=[self.solar, {"error": "offline"}]),
-              patch.object(dashboard, "database", self.db),
-              patch("app.datetime", wraps=datetime) as clock,
-              patch.object(dashboard.time, "sleep", side_effect=advance_minute)):
+        self.monitor.inverter.read.side_effect = [
+            InverterReading(solar_w=0, load_w=7250, grid_w=11000, battery_w=-3750, battery_soc_pct=42),
+            TimeoutError("offline"),
+        ]
+        with patch("core.monitor.datetime", wraps=datetime) as clock:
             clock.now.return_value = self.start
-            with self.assertRaises(StopIteration):
-                self.monitor._run()
+            self.monitor.poll_once()
+            clock.now.return_value = later
+            self.monitor.poll_once()
         first, second = self.samples()
+        self.monitor.tracker.pause.assert_called_once()
         self.assertEqual(tuple(first), (int(self.start.timestamp()), 11000, -3750, 42,
-                                        7200, "Charging", *dashboard.night_charging.decision(0, "charging")))
+                                        7200, "Charging", *night_charging.decision(0, "charging")))
         self.assertEqual(tuple(second)[1:6], (None,) * 5)
         self.assertEqual(second["action"], "No recommendation")
         self.assertEqual(self.monitor.snapshot()["soc"], 42)
@@ -1262,10 +1327,23 @@ class NightRecordingTests(unittest.TestCase):
 
 
 class SolarMonitorTests(unittest.TestCase):
+    def test_battery_sample_retries_after_sqlite_lock_then_stops_for_the_minute(self):
+        tracker = Mock()
+        write = tracker.database.record_battery_sample
+        write.side_effect = [sqlite3.OperationalError("locked"), None]
+        monitor = SolarMonitor(tracker, inverter=Mock(), start_thread=False)
+        now = datetime(2026, 12, 19, 10, tzinfo=UTC)
+        for offset in (0, 2, 4):
+            reading = {"soc": 42, "p_batt": 800 + offset, "battery_power_available": True}
+            monitor._record_battery(reading, now + timedelta(seconds=offset))
+        self.assertEqual(write.call_args_list, [
+            call(now, battery_w=800, home_soc=42),
+            call(now, battery_w=802, home_soc=42),
+        ])
+
     def test_battery_sample_rate_and_missing_readings(self):
         tracker = Mock()
-        with patch.object(dashboard.threading, "Thread"):
-            monitor = dashboard.SolarMonitor(tracker)
+        monitor = SolarMonitor(tracker, inverter=Mock(), start_thread=False)
         now = datetime(2026, 12, 19, 10, tzinfo=UTC)
         reading = {"soc": 0, "p_batt": 0, "battery_power_available": False}
         monitor._record_battery(reading, now)
@@ -1274,31 +1352,21 @@ class SolarMonitorTests(unittest.TestCase):
         tracker.database.record_battery_sample.assert_called_once_with(now, battery_w=None, home_soc=0)
 
     def test_history_read_failure_marks_cached_totals_until_recovery(self):
-        empty = dict.fromkeys(dashboard.ENERGY_SUMMARY_KEYS)
+        empty = dict.fromkeys(ENERGY_SUMMARY_KEYS)
         recorded = {**empty, "rolling_30d": {"solar_generated_kwh": 12.5}}
         database = Mock()
         database.rolling_summaries.side_effect = (
             sqlite3.OperationalError("database is locked"), recorded,
             sqlite3.OperationalError("database is locked"), empty,
         )
-        readings = {"soc": None, "grid_available": True, "p_load": -500,
-                    "p_grid": 0, "p_pv": 500, "p_batt": 0}
+        inverter = Mock()
+        inverter.read.return_value = InverterReading(solar_w=500, load_w=500, grid_w=0, battery_w=0)
+        tracker = Mock(database=database, update=Mock(return_value={}))
+        monitor = SolarMonitor(tracker, inverter=inverter, start_thread=False)
         snapshots = []
-
-        def capture_snapshot(_):
+        for _ in range(4):
+            monitor.poll_once()
             snapshots.append(monitor.snapshot())
-            if len(snapshots) == 4:
-                raise StopIteration
-
-        with (
-            patch.object(dashboard.threading, "Thread"),
-            patch.object(dashboard, "fetch_data", side_effect=lambda: dict(readings)),
-            patch.object(dashboard, "database", database),
-            patch.object(dashboard.time, "sleep", side_effect=capture_snapshot),
-        ):
-            monitor = dashboard.SolarMonitor(Mock(update=Mock(return_value={})))
-            with self.assertRaises(StopIteration):
-                monitor._run()
 
         unavailable, fresh, cached, recovered = snapshots
         self.assertTrue(unavailable["history_stale"])
@@ -1311,10 +1379,124 @@ class SolarMonitorTests(unittest.TestCase):
         self.assertIsNone(recovered["rolling_30d"])
 
 
-class ApiAndRouteTests(unittest.TestCase):
+class DeviceProviderTests(DashboardMixin, unittest.TestCase):
+    def test_open_dashboard_and_control_requests_track_provider_changes(self):
+        car = Mock()
+        with (self.app.test_client() as client,
+              patch.dict(self.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": True})):
+            version = client.get("/data").get_json()["dashboard_version"]
+            self.assertIn(f'data-dashboard-version="{version}"', client.get("/").get_data(as_text=True))
+            with patch.dict(VEHICLES, {"polestar": Provider("New EV", Mock())}):
+                self.assertNotEqual(dashboard_config({}, simulation=True).version, version)
+            with self.site_config(simulation=False), patch.object(self.runtime, "vehicle", car):
+                headers = {"Origin": "http://localhost", "X-Dashboard-Config": "outdated"}
+                result = client.post("/vehicle/charge-limit", headers=headers, json={"level": 80})
+                self.assertEqual(result.status_code, 403)
+                car.request_charge_limit.assert_not_called()
+
+    def test_missing_solar_pauses_history_with_measured_load(self):
+        tracker = Mock()
+        tracker.database.rolling_summaries.return_value = {}
+        provider = Mock()
+        provider.read.return_value = InverterReading(solar_w=None, load_w=800, grid_w=300, battery_w=0)
+        monitor = SolarMonitor(tracker, inverter=provider, start_thread=False)
+        monitor.poll_once()
+        tracker.pause.assert_called_once()
+        tracker.update.assert_not_called()
+        self.assertTrue(monitor.snapshot()["history_paused"])
+        self.assertEqual(monitor.snapshot()["p_load"], -800)
+
+    def test_explicit_none_ignores_saved_credentials(self):
+        settings = {"VEHICLE_PROVIDER": "none", "CHARGER_PROVIDER": "none", "HEATING_PROVIDER": "none",
+                    "WATTPILOT_IP": "example.invalid", "WATTPILOT_PASSWORD": "unused",
+                    "POLESTAR_EMAIL": "driver@example.invalid", "POLESTAR_PASSWORD": "unused",
+                    "VIESSMANN_CLIENT_ID": "unused"}
+        context = DeviceContext(settings, Mock(), Path("."))
+        with patch("threading.Thread.start") as start:
+            for provider in device_providers(settings).values():
+                self.assertIsNone(provider.start(context))
+            start.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "CHARGER_PROVIDER"):
+            device_providers({"CHARGER_PROVIDER": "unregistered"})
+
+    def test_read_only_providers_have_no_controls_or_vendor_aliases(self):
+        read_only = Provider("Example", Mock())
+        device = Mock()
+        device.snapshot.return_value = {"configured": True, "connected": True, "soc": 80}
+        with (patch.dict(self.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": True}),
+              self.site_config(simulation=False, preheat_enabled=True, vehicle=read_only, charger=read_only),
+              patch.object(self.runtime, "vehicle", device),
+              patch.object(self.runtime, "charger", device),
+              patch.object(self.runtime, "monitor", Mock(snapshot=Mock(return_value={"error": "offline"}))),
+              self.app.test_client() as client):
+            payload = client.get("/data").get_json()
+            self.assertEqual(payload["vehicle"]["soc"], 80)
+            self.assertFalse(payload["vehicle"]["preheat_allowed"])
+            self.assertFalse(payload["vehicle"]["charge_limit_allowed"])
+            self.assertFalse(payload["charger"]["mode_allowed"])
+            self.assertNotIn("polestar", payload)
+            self.assertNotIn("wattpilot", payload)
+            self.assertIsNone(payload["night_preview"])
+            for path in ("/vehicle/preheat", "/vehicle/charge-limit", "/charger/mode"):
+                result = client.post(path, headers=self.control_headers(), json={"level": 80, "mode": "Eco"})
+                self.assertEqual(result.status_code, 404)
+            device.request_preheat.assert_not_called()
+            device.request_charge_limit.assert_not_called()
+            device.request_mode.assert_not_called()
+
+    def test_alternate_provider_limits_and_legacy_route_isolation(self):
+        provider = Provider("Other EV", Mock(), charge_limits=(65, 75))
+        car = Mock()
+        car.request_charge_limit.return_value = ("Requested", 202)
+        with (patch.dict(self.app.config, {"LOCAL_CONTROLS_LOOPBACK_BIND": True}),
+              self.site_config(simulation=False, vehicle=provider),
+              patch.object(self.runtime, "vehicle", car),
+              self.app.test_client() as client):
+            html = client.get("/").get_data(as_text=True)
+            self.assertIn("Other EV", html)
+            self.assertIn('aria-label="65%"', html)
+            self.assertNotIn('aria-label="50%"', html)
+            origin = self.control_headers()
+            path = "/vehicle/charge-limit"
+            self.assertEqual(client.post(path, json={"level": 65}).status_code, 403)
+            self.assertEqual(client.post("/polestar/charge-limit", headers=origin, json={"level": 65}).status_code, 404)
+            self.assertEqual(client.post(path, headers=origin, json={"level": 80}).status_code, 400)
+            self.assertEqual(client.post(path, headers=origin, json={"level": 65}).status_code, 202)
+            car.request_charge_limit.assert_called_once_with(65)
+
+    def test_incomplete_balance_pauses_history_and_keeps_solar_reading(self):
+        tracker = Mock()
+        tracker.database.tariff = EnergyTariff()
+        tracker.database.rolling_summaries.return_value = {}
+        provider = Mock()
+        provider.read.return_value = InverterReading(solar_w=4500, grid_w=300)
+        monitor = SolarMonitor(tracker, inverter=provider, start_thread=False)
+        monitor.poll_once()
+        tracker.pause.assert_called_once()
+        tracker.update.assert_not_called()
+        with (patch.object(self.runtime, "monitor", monitor),
+              self.app.test_client() as client):
+            data = client.get("/data").get_json()
+            self.assertIsNone(data["p_load_w"])
+            self.assertEqual(data["p_load"], "— W")
+            self.assertTrue(data["history_paused"])
+            self.assertEqual(data["p_pv_w"], 4500)
+
+
+class ApiAndRouteTests(DashboardMixin, unittest.TestCase):
+    def test_storage_errors_are_distinct_from_empty_history(self):
+        with (self.app.test_client() as client,
+              self.site_config(simulation=False),
+              patch.object(self.runtime.database, "connect", side_effect=sqlite3.OperationalError("locked"))):
+            for url in ("/history/daily", "/history/charging", "/history/viessmann"):
+                response = client.get(url)
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.get_json(), {"error": "History temporarily unavailable."})
+            self.assertIn(b"Heating history is temporarily unavailable", client.get("/heating").data)
+
     def test_power_chart_is_separate_and_simulation_does_not_read_live_history(self):
-        with (dashboard.app.test_client() as client,
-              patch.object(dashboard.database, "power_history") as history):
+        with (self.app.test_client() as client,
+              patch.object(self.runtime.database, "power_history") as history):
             page = client.get("/").get_data(as_text=True)
             self.assertIn('href="/history/power"', page)
             self.assertNotIn("power_history.js", page)
@@ -1324,7 +1506,7 @@ class ApiAndRouteTests(unittest.TestCase):
             self.assertIn('"home_soc":', chart)
             self.assertIn('"car_soc":', chart)
             history.assert_not_called()
-            with patch.object(dashboard, "SIMULATION_MODE", False):
+            with self.site_config(simulation=False):
                 history.return_value = [{"time": "2026-12-19T10:00:00+00:00"}]
                 self.assertIn(b"No completed readings", client.get("/history/power").data)
                 history.side_effect = sqlite3.OperationalError("locked")
@@ -1359,10 +1541,10 @@ class ApiAndRouteTests(unittest.TestCase):
             }
         }
 
-        with patch.object(
-            dashboard.requests, "get", side_effect=[flow_response, storage_response]
+        with patch(
+            "integrations.inverters.fronius.requests.get", side_effect=[flow_response, storage_response]
         ) as get:
-            result = dashboard.fetch_data()
+            result = fetch_data(FroniusInverter("inverter.local"))
 
         self.assertEqual(result["soc"], 63.2)
         self.assertEqual(result["temp"], 24.6)
@@ -1370,8 +1552,9 @@ class ApiAndRouteTests(unittest.TestCase):
         self.assertEqual(result["p_grid"], -801)
         self.assertTrue(result["battery_power_available"])
         self.assertEqual(get.call_count, 2)
-        get.assert_any_call(dashboard.STORAGE_API, timeout=3)
-        get.assert_any_call(dashboard.POWERFLOW_API, timeout=3)
+        base = "http://inverter.local/solar_api/v1"
+        get.assert_any_call(f"{base}/GetStorageRealtimeData.cgi", timeout=3)
+        get.assert_any_call(f"{base}/GetPowerFlowRealtimeData.fcgi", timeout=3)
 
     def test_battery_power_availability_is_independent_of_storage_readings(self):
         storage = Mock()
@@ -1382,12 +1565,12 @@ class ApiAndRouteTests(unittest.TestCase):
             with self.subTest(raw_power=raw_power):
                 flow = Mock()
                 flow.json.return_value = {"Body": {"Data": {"Site": {"P_Akku": raw_power}}}}
-                with patch.object(dashboard.requests, "get", side_effect=[flow, storage]):
-                    reading = dashboard.fetch_data()
+                with patch("integrations.inverters.fronius.requests.get", side_effect=[flow, storage]):
+                    reading = fetch_data(FroniusInverter("inverter.local"))
                 monitor = Mock(snapshot=Mock(return_value=reading))
                 with (
-                    patch.object(dashboard, "simulation_monitor", monitor),
-                    dashboard.app.test_client() as client,
+                    patch.object(self.runtime, "monitor", monitor),
+                    self.app.test_client() as client,
                 ):
                     result = client.get("/data").get_json()
                 self.assertEqual(result["soc"], 71)
@@ -1395,17 +1578,17 @@ class ApiAndRouteTests(unittest.TestCase):
                 self.assertIs(result["battery_power_available"], expected_available)
 
     def test_fetch_data_returns_error_when_request_fails(self):
-        with patch.object(
-            dashboard.requests, "get", side_effect=TimeoutError("offline")
+        with patch(
+            "integrations.inverters.fronius.requests.get", side_effect=TimeoutError("offline")
         ):
-            result = dashboard.fetch_data()
+            result = fetch_data(FroniusInverter("inverter.local"))
 
         self.assertEqual(result, {"error": "offline"})
 
     def test_format_power_uses_threshold_and_units(self):
-        self.assertEqual(dashboard.format_power(14.9), "0 W")
-        self.assertEqual(dashboard.format_power(-999), "-999 W")
-        self.assertEqual(dashboard.format_power(1_234), "1.23 kW")
+        self.assertEqual(format_power(14.9), "0 W")
+        self.assertEqual(format_power(-999), "-999 W")
+        self.assertEqual(format_power(1_234), "1.23 kW")
 
     def test_data_route_keeps_signed_watts_and_adds_display_values(self):
         monitor = Mock()
@@ -1417,8 +1600,8 @@ class ApiAndRouteTests(unittest.TestCase):
         }
 
         with (
-            patch.object(dashboard, "simulation_monitor", monitor),
-            dashboard.app.test_client() as client,
+            patch.object(self.runtime, "monitor", monitor),
+            self.app.test_client() as client,
         ):
             response = client.get("/data")
 
@@ -1430,7 +1613,7 @@ class ApiAndRouteTests(unittest.TestCase):
         self.assertEqual(payload["p_grid"], "-900 W")
 
     def test_manifest_route_serves_install_metadata(self):
-        with dashboard.app.test_client() as client:
+        with self.app.test_client() as client:
             response = client.get("/manifest.webmanifest")
             self.addCleanup(response.close)
 
@@ -1446,7 +1629,7 @@ class ApiAndRouteTests(unittest.TestCase):
         )
 
     def test_index_advertises_pwa_and_registration_script(self):
-        with dashboard.app.test_client() as client:
+        with self.app.test_client() as client:
             response = client.get("/")
 
         html = response.get_data(as_text=True)
@@ -1459,7 +1642,7 @@ class ApiAndRouteTests(unittest.TestCase):
         self.assertIn('id="install-app"', html)
 
     def test_index_separates_outside_temperature_from_heat_pump_card(self):
-        with dashboard.app.test_client() as client:
+        with self.app.test_client() as client:
             response = client.get("/")
         html = response.get_data(as_text=True)
         header, content = html.split("</header>", 1)
@@ -1474,7 +1657,7 @@ class ApiAndRouteTests(unittest.TestCase):
         self.assertNotIn('id="viessmann-history"', content)
 
     def test_index_groups_live_power_devices_and_totals(self):
-        with dashboard.app.test_client() as client:
+        with self.app.test_client() as client:
             response = client.get("/")
         html = response.get_data(as_text=True)
         self.assertLess(html.index('id="live-power-heading"'), html.index('id="devices-heading"'))
@@ -1483,7 +1666,7 @@ class ApiAndRouteTests(unittest.TestCase):
         self.assertNotIn("<summary>Energy details</summary>", html)
 
     def test_energy_table_has_period_rows_and_metric_columns(self):
-        with dashboard.app.test_client() as client:
+        with self.app.test_client() as client:
             html = client.get("/").get_data(as_text=True)
             payload = client.get("/data").get_json()
         start = html.index('<table class="energy-table"')
@@ -1516,7 +1699,7 @@ class ApiAndRouteTests(unittest.TestCase):
                 self.assertIn(field, payload[period])
 
     def test_tile_diagram_is_inside_live_power(self):
-        with dashboard.app.test_client() as client:
+        with self.app.test_client() as client:
             response = client.get("/")
         html = response.get_data(as_text=True)
         live_power = html[html.index('id="live-power-heading"'):html.index('id="devices-heading"')]
@@ -1554,7 +1737,7 @@ class ApiAndRouteTests(unittest.TestCase):
                     self.assertEqual(dot.find("animate").get("values"), opacity)
 
     def test_tiles_contain_their_labels_and_readings(self):
-        with dashboard.app.test_client() as client:
+        with self.app.test_client() as client:
             html = client.get("/").get_data(as_text=True)
         for kind, label, power in (
             ("solar", "solar-label", "p_pv"), ("house", "house-power-label", "p_load"),
@@ -1570,7 +1753,7 @@ class ApiAndRouteTests(unittest.TestCase):
                 self.assertIn(f'id="{power}" class="value"', readout)
 
     def test_battery_tile_shows_power_and_direction_only(self):
-        with dashboard.app.test_client() as client:
+        with self.app.test_client() as client:
             html = client.get("/").get_data(as_text=True)
         start = html.index('<div id="power-battery"')
         end = html.index("\n                </div>", start)
@@ -1581,7 +1764,7 @@ class ApiAndRouteTests(unittest.TestCase):
             self.assertNotIn(f'id="{id_}"', row)
 
     def test_devices_keep_primary_readings_with_the_title_and_one_summary_below(self):
-        with dashboard.app.test_client() as client:
+        with self.app.test_client() as client:
             html = client.get("/").get_data(as_text=True)
         start = html.index('id="devices-heading"')
         end = html.index('id="energy-totals-heading"', start)
@@ -1639,7 +1822,7 @@ class ApiAndRouteTests(unittest.TestCase):
             ("/app-assets/pwa.js", "text/javascript"),
         )
 
-        with dashboard.app.test_client() as client:
+        with self.app.test_client() as client:
             for path, mimetype in assets:
                 with self.subTest(path=path):
                     response = client.get(path)
@@ -1648,7 +1831,7 @@ class ApiAndRouteTests(unittest.TestCase):
                     response.close()
 
     def test_service_worker_route_allows_root_scope_and_disables_http_cache(self):
-        with dashboard.app.test_client() as client:
+        with self.app.test_client() as client:
             response = client.get("/service-worker.js")
             self.addCleanup(response.close)
 
@@ -1709,6 +1892,26 @@ class MacLauncherTests(unittest.TestCase):
 
 
 class ConfigurationWizardTests(unittest.TestCase):
+    def test_night_window_reprompts_and_persists(self):
+        values = config_wizard.load_values(config_wizard.EXAMPLE_FILE)
+        with patch("builtins.input", side_effect=["y", "22:00", "22:00", "2000", "", "05:30", ""]), \
+                patch("builtins.print"):
+            schedule = config_wizard.configure_night_schedule(values)
+        self.assertEqual(schedule.label, "22:00–05:30 minimum charge of 2 kW")
+        content = config_wizard.render_env(values)
+        self.assertIn('NIGHT_CHARGING_END="05:30"', content)
+        self.assertIn('NIGHT_CHARGING_MIN_W="2000"', content)
+
+    def test_registered_inverter_is_preserved_and_unknown_names_reprompt(self):
+        values = {"INVERTER_PROVIDER": "alternate"}
+        with (patch.dict(config_wizard.LIVE_INVERTERS, {"alternate": Mock()}),
+              patch("builtins.input", side_effect=["", "unknown", ""]) as prompt,
+              patch("builtins.print")):
+            self.assertFalse(config_wizard.configure_inverter(values))
+        self.assertEqual(values["INVERTER_PROVIDER"], "alternate")
+        self.assertNotIn("FRONIUS_IP", values)
+        self.assertEqual(prompt.call_count, 3)
+
     def test_validators_reject_invalid_network_and_price_values(self):
         with self.assertRaises(ValueError):
             config_wizard.validate_host("http://192.168.1.10")
@@ -1724,12 +1927,14 @@ class ConfigurationWizardTests(unittest.TestCase):
     def test_rendered_configuration_quotes_values_and_never_omits_settings(self):
         content = config_wizard.render_env(
             {
+                "INVERTER_PROVIDER": "fronius",
                 "FRONIUS_IP": "192.168.1.10",
                 "WATTPILOT_PASSWORD": 'secret "value"',
                 "CURRENCY_SYMBOL": "€",
             }
         )
 
+        self.assertIn('INVERTER_PROVIDER="fronius"', content)
         self.assertIn('FRONIUS_IP="192.168.1.10"', content)
         self.assertIn('WATTPILOT_PASSWORD="secret \\"value\\""', content)
         self.assertIn('CURRENCY_SYMBOL="€"', content)

@@ -15,7 +15,7 @@ const waterCycle = {
     outside_temp_c: 3,
 };
 
-function dashboard() {
+function dashboard({ modes = ["Eco", "Standard"], limits = [50, 60, 70, 80, 90, 100] } = {}) {
     function element() {
         return {
             dataset: {},
@@ -69,10 +69,20 @@ function dashboard() {
                 tileHeights[kind]);
         };
     }
-    const limitButtons = [50, 60, 70, 80, 90, 100].map(level => ({ ...element(), value: String(level) }));
+    nodes.get("polestar-card").dataset.label = "Polestar";
+    nodes.get("polestar-card").dataset.verification = "Sign in at polestar.com and complete verification.";
+    nodes.get("viessmann-card").dataset.label = "Viessmann";
+    nodes.get("viessmann-connect").setAttribute("href", "/viessmann/connect");
+    nodes.get("wattpilot-energy-card").dataset.label = "Wattpilot";
+    const limitButtons = limits.map(level => ({ ...element(), value: String(level) }));
+    const modeButtons = modes.map(value => {
+        const button = { ...element(), value };
+        nodes.set(`wattpilot-${value.toLowerCase()}`, button);
+        return button;
+    });
     for (const [group, buttons] of [
         ["polestar-limit", limitButtons],
-        ["wattpilot-toggle", [nodes.get("wattpilot-eco"), nodes.get("wattpilot-standard")]],
+        ["wattpilot-toggle", modeButtons],
     ]) {
         for (const button of buttons) {
             button.disabled = true;
@@ -103,6 +113,7 @@ function dashboard() {
     const context = {
         AbortController,
         window: {
+            location: { reload() { this.reloaded = true; } },
             addEventListener() {},
             setTimeout(run, delay) {
                 const id = ++nextTimer;
@@ -114,9 +125,11 @@ function dashboard() {
         performance: { now: () => clock },
         Date: class extends Date { static now() { return wallStart + clock + wallOffset; } },
         document: {
+            body: { dataset: { dashboardVersion: "current" } },
             getElementById: (id) => nodes.get(id),
             querySelectorAll: (selector) => {
                 if (selector === "#polestar-limit button") return limitButtons;
+                if (selector === "#wattpilot-toggle button") return modeButtons;
                 assert.equal(selector, ".energy-table [data-energy-field]");
                 return [...energyCells.values()];
             },
@@ -135,6 +148,7 @@ function dashboard() {
     });
     return {
         poll: context.updateData,
+        location: context.window.location,
         showNightScenario: context.showNightScenario,
         resize(width, height = width) {
             boardWidth = width;
@@ -186,6 +200,41 @@ function dashboard() {
         replyData,
     };
 }
+
+test("changed settings reload the dashboard and cancel queued commands", async () => {
+    const ui = dashboard();
+    const older = ui.poll();
+    const current = ui.poll();
+    ui.replyData(1, { dashboard_version: "current", vehicle: {
+        configured: true, connected: true, preheat_allowed: true, ...initialPreheatVersion,
+    } });
+    await current;
+    ui.replyData(0, { dashboard_version: "old" });
+    await older;
+    assert.ok(!ui.location.reloaded);
+    assert.ok(ui.preheat());
+    const changed = ui.poll();
+    ui.replyData(2, { dashboard_version: "new" });
+    await changed;
+    assert.ok(ui.location.reloaded);
+    ui.advanceTime(5000);
+    assert.equal(ui.requests.length, 3);
+});
+
+test("missing solar pauses totals without hiding measured load; zero restores recording", async () => {
+    const ui = dashboard();
+    const poll = ui.poll();
+    ui.replyData(0, { p_pv_w: null, p_load_w: -800, history_paused: true });
+    await poll;
+    assert.equal(ui.node("p_pv").textContent, "— W");
+    assert.equal(ui.node("p_load").textContent, "800 W");
+    assert.match(ui.node("energy-totals-status").textContent, /Recording paused/);
+    const next = ui.poll();
+    ui.replyData(1, { p_pv_w: 0, p_load_w: -800 });
+    await next;
+    assert.equal(ui.node("p_pv").textContent, "0 W");
+    assert.equal(ui.node("energy-totals-status").textContent, "");
+});
 
 test("an older failed poll cannot clear newer live readings", async () => {
     const ui = dashboard();
@@ -275,6 +324,38 @@ test("fetch timestamps do not change the live reconnect message", () => {
     ui.updateHeatPump({ ...expired, updated_at: "2026-12-04T10:05:00Z" });
     assert.equal(status.textWrites, 1);
     assert.equal(ui.node("viessmann-fetched"), undefined);
+});
+
+test("unknown house load stays blank while solar and car power remain visible", async () => {
+    const ui = dashboard();
+    const poll = ui.poll();
+    ui.replyData(0, {
+        p_pv_w: 4500, p_load_w: null, load_available: false,
+        charger: { configured: true, connected: true, power_w: 3500, status: "Charging" },
+    });
+    await poll;
+    assert.equal(ui.node("p_load").textContent, "— W");
+    assert.equal(ui.node("p_pv").textContent, "4.50 kW");
+    assert.equal(ui.node("p_car").textContent, "3.50 kW");
+});
+
+test("read-only devices display telemetry without command buttons or shortcuts", async () => {
+    const ui = dashboard({ modes: [], limits: [] });
+    const poll = ui.poll();
+    ui.replyData(0, {
+        vehicle: { configured: true, connected: true, soc: 51 },
+        charger: { configured: true, connected: true, mode: "Automatic" },
+        heating: waterCycle,
+    });
+    await poll;
+    assert.equal(ui.node("polestar-card-soc").textContent, "51%");
+    assert.equal(ui.node("viessmann-activity").textContent, "Hot-water cycle active");
+    assert.equal(ui.node("wattpilot-mode-label").textContent, "Automatic");
+    for (const id of ["polestar-limit", "polestar-preheat-button", "wattpilot-toggle"]) {
+        assert.equal(ui.node(id).hidden, true);
+    }
+    for (const key of ["5", "H", "E", "S"]) assert.equal(ui.pressKey(key), false);
+    assert.equal(ui.requests.length, 1);
 });
 
 test("the tiles show grid and battery direction and count car charging once", async () => {
@@ -479,7 +560,7 @@ test("Polestar limit waits for reported SOC target and keeps actual charge separ
     const change = ui.setLimit(full);
     assert.ok(ui.limitButtons.every(button => button.disabled));
     assert.equal(current.getAttribute("aria-pressed"), "true");
-    assert.equal(ui.requests[1].url, "/polestar/charge-limit");
+    assert.equal(ui.requests[1].url, "/vehicle/charge-limit");
     assert.equal(ui.requests[1].options.method, "POST");
     assert.deepEqual(JSON.parse(ui.requests[1].options.body), { level: 100 });
     ui.replyData(1, {});
@@ -567,9 +648,9 @@ test("Polestar preheat sends once, then stays disabled until the car reports idl
     assert.equal(ui.requests.length, 2);
 
     const sending = ui.advanceTime(1);
-    assert.equal(ui.requests[2].url, "/polestar/preheat");
+    assert.equal(ui.requests[2].url, "/vehicle/preheat");
     assert.equal(ui.requests[2].options.method, "POST");
-    assert.equal(ui.requests[2].options.headers, undefined);
+    assert.equal(ui.requests[2].options.headers["X-Dashboard-Config"], "current");
     assert.equal(button.disabled, true);
     assert.equal(button.textContent, "Preheat");
     ui.preheat();
@@ -918,7 +999,7 @@ test("H uses the five-second preheat countdown and Esc cancels it", async () => 
     assert.equal(ui.pressKey("h"), true);
     const sending = ui.advanceTime(5000);
     assert.equal(announcement.textContent, "");
-    assert.equal(ui.requests[2].url, "/polestar/preheat");
+    assert.equal(ui.requests[2].url, "/vehicle/preheat");
     assert.equal(ui.requests[2].options.method, "POST");
     ui.replyData(2, { message: "Cabin preheating started." });
     await sending;
@@ -942,7 +1023,7 @@ test("Fronius outage polls preserve a countdown when Polestar is available", asy
     await second;
     assert.equal(ui.node("polestar-preheat-button").textContent, "Cancel · 3s");
     const sending = ui.advanceTime(3000);
-    assert.equal(ui.requests[2].url, "/polestar/preheat");
+    assert.equal(ui.requests[2].url, "/vehicle/preheat");
     ui.replyData(2, { message: "Cabin preheating started." });
     await sending;
 });
@@ -968,7 +1049,7 @@ test("battery poll failures do not disable Preheat or cancel its countdown", asy
     assert.equal(button.textContent, "Cancel · 3s");
 
     const sending = ui.advanceTime(3000);
-    assert.equal(ui.requests[2].url, "/polestar/preheat");
+    assert.equal(ui.requests[2].url, "/vehicle/preheat");
     ui.replyData(2, { message: "Preheat requested. Check the Polestar app for confirmation." });
     await sending;
     assert.equal(button.textContent, "Preheat");
@@ -1125,7 +1206,7 @@ test("5–9 and 0 select the corresponding Polestar charge limit once", async ()
         assert.equal(ui.pressKey(key), true);
         assert.equal(ui.pressKey("5"), false);
         assert.equal(ui.requests.length, 2);
-        assert.equal(ui.requests[1].url, "/polestar/charge-limit");
+        assert.equal(ui.requests[1].url, "/vehicle/charge-limit");
         assert.deepEqual(JSON.parse(ui.requests[1].options.body), { level });
     }
 });
@@ -1140,7 +1221,7 @@ test("E and S switch Wattpilot modes through the enabled button", async () => {
         assert.equal(ui.pressKey(key), true);
         assert.equal(ui.pressKey(key), false);
         assert.equal(ui.requests.length, 2);
-        assert.equal(ui.requests[1].url, "/wattpilot/mode");
+        assert.equal(ui.requests[1].url, "/charger/mode");
         assert.deepEqual(JSON.parse(ui.requests[1].options.body), { mode });
     }
 });
@@ -1189,7 +1270,7 @@ test("Wattpilot switches once and only highlights the reported mode", async () =
     const change = ui.switchMode("Standard");
     await ui.switchMode("Standard");
     assert.equal(ui.requests.length, 2);
-    assert.equal(ui.requests[1].url, "/wattpilot/mode");
+    assert.equal(ui.requests[1].url, "/charger/mode");
     assert.equal(ui.requests[1].options.method, "POST");
     assert.deepEqual(JSON.parse(ui.requests[1].options.body), { mode: "Standard" });
     assert.equal(standard.getAttribute("aria-pressed"), "false");
